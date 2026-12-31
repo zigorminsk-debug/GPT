@@ -7,6 +7,8 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -35,6 +37,7 @@ class ChatGPTAuth(private val context: Context) {
         .build()
 
     data class Account(val email: String, val clientId: String)
+    private val refreshMutex = Mutex()
 
     private fun prefs() = EncryptedSharedPreferences.create(
         context,
@@ -138,10 +141,10 @@ class ChatGPTAuth(private val context: Context) {
             require("chatgpt.tokens.use.direct" in scopes && "resource.invoke" in scopes) {
                 "Аккаунт не разрешил использование лимита ChatGPT для приложения."
             }
-            val email = claims.optString("email", "ChatGPT account")
+            val email = claims.optString("email", "ChatGPT account")\n            val subject = claims.optString("sub")\n            require(subject.isNotBlank()) { "В ID token отсутствует subject." }
             p.edit()
                 .putString("client_id", issuedClientId)
-                .putString("email", email)
+                .putString("email", email)\n                .putString("subject", subject)
                 .putString("id_token", idToken)
                 .putString("access_token", tokenJson.getString("access_token"))
                 .putString("refresh_token", tokenJson.getString("refresh_token"))
