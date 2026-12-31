@@ -7,12 +7,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.AttachFile
-import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -24,42 +25,116 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 
+private data class ChatMessage(val id: Long, val text: String, val fromUser: Boolean)
+
 class MainActivity : ComponentActivity() {
     private val auth by lazy { ChatGPTAuth(applicationContext) }
+    private val api by lazy { ChatGPTApi(auth) }
     private var account by mutableStateOf<ChatGPTAuth.Account?>(null)
     private var signingIn by mutableStateOf(false)
-    private var authMessage by mutableStateOf<String?>(null)
+    private var sending by mutableStateOf(false)
+    private var status by mutableStateOf<String?>(null)
+    private var models by mutableStateOf<List<GPTModel>>(emptyList())
+    private var selectedModel by mutableStateOf("")
+    private var messages by mutableStateOf(listOf<ChatMessage>())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         account = runCatching { auth.currentAccount() }.getOrNull()
-        setContent { GPTMobileApp(
-            account = account,
-            signingIn = signingIn,
-            authMessage = authMessage,
-            onSignIn = ::startSignIn,
-            onSignOut = {
-                auth.signOut()
-                account = null
-                authMessage = "Аккаунт отключён на этом устройстве."
-            }
-        ) }
+        setContent {
+            GPTMobileApp(
+                account = account,
+                signingIn = signingIn,
+                sending = sending,
+                status = status,
+                models = models,
+                selectedModel = selectedModel,
+                messages = messages,
+                onSignIn = ::startSignIn,
+                onSignOut = ::startSignOut,
+                onRefreshModels = ::loadModels,
+                onSelectModel = { selectedModel = it },
+                onSend = ::sendMessage,
+                onNewChat = { messages = emptyList() }
+            )
+        }
+        if (account != null) loadModels()
     }
 
     private fun startSignIn() {
         if (signingIn) return
         signingIn = true
-        authMessage = "Открой системный браузер и подтверди доступ."
+        status = "Открой системный браузер и подтверди доступ к ChatGPT."
         lifecycleScope.launch {
             try {
                 account = auth.signIn { url ->
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
                 }
-                authMessage = "ChatGPT подключён. Следующий этап — отправка сообщений."
+                status = "Аккаунт подключён. Загружаю доступные модели…"
+                loadModels()
             } catch (e: Exception) {
-                authMessage = e.message ?: "Не удалось выполнить вход."
+                status = e.message ?: "Не удалось выполнить вход."
             } finally {
                 signingIn = false
+            }
+        }
+    }
+
+    private fun startSignOut() {
+        lifecycleScope.launch {
+            val remoteRevoked = runCatching { auth.signOut() }.getOrDefault(false)
+            account = null
+            models = emptyList()
+            selectedModel = ""
+            messages = emptyList()
+            status = if (remoteRevoked) "Сессия ChatGPT отключена." else
+                "Токены удалены с телефона. Удалённое отключение не подтверждено; при необходимости отключи GPT Mobile в настройках ChatGPT."
+        }
+    }
+
+    private fun loadModels() {
+        if (account == null) return
+        lifecycleScope.launch {
+            try {
+                models = api.listModels()
+                if (selectedModel.isBlank() || models.none { it.slug == selectedModel }) {
+                    selectedModel = models.firstOrNull()?.slug.orEmpty()
+                }
+                status = if (models.isEmpty()) "Для этого подключения модели не доступны." else
+                    "Подключено: ${account?.email}. Модели загружены."
+            } catch (e: Exception) {
+                status = e.message ?: "Не удалось загрузить модели."
+            }
+        }
+    }
+
+    private fun sendMessage(prompt: String) {
+        if (sending || account == null || selectedModel.isBlank() || prompt.isBlank()) return
+        sending = true
+        val userId = System.nanoTime()
+        val assistantId = userId + 1
+        messages = messages + ChatMessage(userId, prompt, true) + ChatMessage(assistantId, "", false)
+        lifecycleScope.launch {
+            try {
+                api.sendMessage(selectedModel, prompt) { delta ->
+                    val last = messages.lastOrNull()
+                    if (last?.id == assistantId) {
+                        messages = messages.dropLast(1) + last.copy(text = last.text + delta)
+                    }
+                }
+                if (messages.lastOrNull()?.id == assistantId && messages.last().text.isBlank()) {
+                    messages = messages.dropLast(1) + messages.last().copy(text = "Пустой ответ.")
+                }
+            } catch (e: Exception) {
+                val last = messages.lastOrNull()
+                if (last?.id == assistantId) {
+                    messages = messages.dropLast(1) + last.copy(
+                        text = if (last.text.isBlank()) "Ошибка: ${e.message}" else last.text + "\n\n[Поток прерван: ${e.message}]"
+                    )
+                }
+                status = e.message
+            } finally {
+                sending = false
             }
         }
     }
@@ -69,9 +144,17 @@ class MainActivity : ComponentActivity() {
 private fun GPTMobileApp(
     account: ChatGPTAuth.Account?,
     signingIn: Boolean,
-    authMessage: String?,
+    sending: Boolean,
+    status: String?,
+    models: List<GPTModel>,
+    selectedModel: String,
+    messages: List<ChatMessage>,
     onSignIn: () -> Unit,
-    onSignOut: () -> Unit
+    onSignOut: () -> Unit,
+    onRefreshModels: () -> Unit,
+    onSelectModel: (String) -> Unit,
+    onSend: (String) -> Unit,
+    onNewChat: () -> Unit
 ) {
     MaterialTheme(colorScheme = darkColorScheme(
         background = Color(0xFF101214),
@@ -79,7 +162,10 @@ private fun GPTMobileApp(
         primary = Color(0xFF9CCDBB)
     )) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            ChatHome(account, signingIn, authMessage, onSignIn, onSignOut)
+            ChatHome(
+                account, signingIn, sending, status, models, selectedModel, messages,
+                onSignIn, onSignOut, onRefreshModels, onSelectModel, onSend, onNewChat
+            )
         }
     }
 }
@@ -88,71 +174,137 @@ private fun GPTMobileApp(
 private fun ChatHome(
     account: ChatGPTAuth.Account?,
     signingIn: Boolean,
-    authMessage: String?,
+    sending: Boolean,
+    status: String?,
+    models: List<GPTModel>,
+    selectedModel: String,
+    messages: List<ChatMessage>,
     onSignIn: () -> Unit,
-    onSignOut: () -> Unit
+    onSignOut: () -> Unit,
+    onRefreshModels: () -> Unit,
+    onSelectModel: (String) -> Unit,
+    onSend: (String) -> Unit,
+    onNewChat: () -> Unit
 ) {
     var prompt by remember { mutableStateOf("") }
+    var modelMenu by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(messages.size, messages.lastOrNull()?.text) {
+        if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex)
+    }
+
     Column(
-        Modifier.fillMaxSize().padding(18.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("GPT Mobile", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
                 Text("Независимый клиент для Android", color = Color(0xFF9AA3A8), style = MaterialTheme.typography.bodySmall)
             }
-            IconButton(onClick = { prompt = "" }) {
-                Icon(Icons.Outlined.Add, contentDescription = "Новый чат")
-            }
+            IconButton(onClick = onNewChat) { Icon(Icons.Outlined.Add, contentDescription = "Новый чат") }
         }
-        Card(
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF1A2522)),
-            shape = RoundedCornerShape(20.dp)
-        ) {
-            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    if (account == null) "Подключи свой ChatGPT" else "ChatGPT подключён",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Medium
-                )
-                Text(
-                    account?.email ?: "Вход выполняется через системный браузер OpenAI. Приложение запросит отдельное разрешение на использование доступного лимита ChatGPT.",
-                    color = Color(0xFFD0D8D4), style = MaterialTheme.typography.bodyMedium
-                )
-                if (account == null) {
+
+        if (account == null) {
+            Card(colors = CardDefaults.cardColors(containerColor = Color(0xFF1A2522))) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Подключи свой ChatGPT", style = MaterialTheme.typography.titleLarge)
+                    Text("Вход откроется в системном браузере OpenAI. Разрешение на использование плана ChatGPT запрашивается отдельно.")
                     Button(onClick = onSignIn, enabled = !signingIn) {
                         Text(if (signingIn) "Ожидаю подтверждения…" else "Продолжить с ChatGPT")
                     }
-                } else {
-                    OutlinedButton(onClick = onSignOut) { Text("Отключить аккаунт") }
                 }
-                authMessage?.let {
-                    Text(it, color = Color(0xFFB7DDCA), style = MaterialTheme.typography.labelSmall)
+            }
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(account.email, style = MaterialTheme.typography.bodyMedium)
+                    Text("Используется разрешённый лимит ChatGPT", color = Color(0xFF9CCDBB), style = MaterialTheme.typography.labelSmall)
+                }
+                TextButton(onClick = onSignOut) { Text("Выйти") }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box {
+                    OutlinedButton(onClick = { modelMenu = true }, enabled = models.isNotEmpty()) {
+                        Text(models.firstOrNull { it.slug == selectedModel }?.name ?: "Выбрать модель")
+                    }
+                    DropdownMenu(expanded = modelMenu, onDismissRequest = { modelMenu = false }) {
+                        models.forEach { model ->
+                            DropdownMenuItem(
+                                text = { Text(model.name) },
+                                onClick = { onSelectModel(model.slug); modelMenu = false }
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = onRefreshModels) { Text("Обновить модели") }
+            }
+        }
+
+        if (status != null) {
+            Text(status, color = Color(0xFF9AA3A8), style = MaterialTheme.typography.labelSmall)
+        }
+
+        if (messages.isEmpty()) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(Modifier.size(58.dp).background(Color(0xFF24342E), CircleShape), contentAlignment = Alignment.Center) {
+                        Text("✳", color = Color(0xFFB7DDCA), style = MaterialTheme.typography.headlineMedium)
+                    }
+                    Text("Чем могу помочь?", style = MaterialTheme.typography.headlineSmall)
+                    Text(if (account == null) "Сначала подключи аккаунт ChatGPT." else "Напиши сообщение, чтобы начать диалог.", color = Color(0xFF9AA3A8))
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                state = listState,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(vertical = 6.dp)
+            ) {
+                items(messages, key = { it.id }) { message ->
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = if (message.fromUser) Arrangement.End else Arrangement.Start
+                    ) {
+                        Surface(
+                            color = if (message.fromUser) Color(0xFF263B33) else Color(0xFF1A1D20),
+                            shape = RoundedCornerShape(18.dp),
+                            modifier = Modifier.widthIn(max = 320.dp)
+                        ) {
+                            Text(
+                                message.text.ifBlank { if (sending) "…" else "" },
+                                Modifier.padding(14.dp),
+                                color = Color(0xFFE6ECE9)
+                            )
+                        }
+                    }
                 }
             }
         }
-        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(Modifier.size(58.dp).background(Color(0xFF24342E), CircleShape), contentAlignment = Alignment.Center) {
-                    Text("✳", color = Color(0xFFB7DDCA), style = MaterialTheme.typography.headlineMedium)
-                }
-                Text("Чем могу помочь?", style = MaterialTheme.typography.headlineSmall)
-                Text(
-                    if (account == null) "Сначала подключи аккаунт ChatGPT." else "Подключение готово. Отправка сообщений появится следующим этапом.",
-                    color = Color(0xFF9AA3A8)
-                )
-            }
-        }
+
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            IconButton(onClick = { }) { Icon(Icons.Outlined.AttachFile, contentDescription = "Прикрепить файл") }
             OutlinedTextField(
-                value = prompt, onValueChange = { prompt = it },
-                modifier = Modifier.weight(1f), placeholder = { Text("Напиши сообщение…") },
-                maxLines = 4, shape = RoundedCornerShape(24.dp), enabled = account != null
+                value = prompt,
+                onValueChange = { prompt = it },
+                modifier = Modifier.weight(1f),
+                placeholder = { Text("Напиши сообщение…") },
+                maxLines = 5,
+                shape = RoundedCornerShape(24.dp),
+                enabled = account != null && models.isNotEmpty() && !sending
             )
-            IconButton(onClick = { }) { Icon(Icons.Outlined.Mic, contentDescription = "Голос") }
-            IconButton(onClick = { }, enabled = false) { Icon(Icons.Outlined.Send, contentDescription = "Отправить") }
+            IconButton(
+                onClick = {
+                    val text = prompt.trim()
+                    prompt = ""
+                    onSend(text)
+                },
+                enabled = account != null && models.isNotEmpty() && !sending && prompt.isNotBlank()
+            ) {
+                Icon(Icons.Outlined.Send, contentDescription = "Отправить")
+            }
         }
         Text(
             "Независимый проект. Не является официальным приложением OpenAI.",
