@@ -207,11 +207,11 @@ class ChatGPTAuth(private val context: Context) {
             }
             val email = claims.optString("email", "ChatGPT account")
             val subject = claims.optString("sub")
-            require(subject.isNotBlank()) { "В ID token отсутствует subject." }\n            val subject = claims.optString("sub")\n            require(subject.isNotBlank()) { "В ID token отсутствует subject." }
+            require(subject.isNotBlank()) { "В ID token отсутствует subject." }
             p.edit()
                 .putString("client_id", issuedClientId)
                 .putString("email", email)
-                .putString("subject", subject)\n                .putString("subject", subject)
+                .putString("subject", subject)
                 .putString("id_token", idToken)
                 .putString("access_token", tokenJson.getString("access_token"))
                 .putString("refresh_token", tokenJson.getString("refresh_token"))
