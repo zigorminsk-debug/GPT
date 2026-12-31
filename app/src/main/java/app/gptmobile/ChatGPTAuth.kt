@@ -1,0 +1,176 @@
+package app.gptmobile
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.FormBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import com.nimbusds.jose.crypto.RSASSAVerifier
+import com.nimbusds.jose.jwk.RSAKey
+import com.nimbusds.jose.jwk.JWKSet
+import com.nimbusds.jwt.SignedJWT
+import org.json.JSONObject
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.URL
+import java.net.URLEncoder
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+/**
+ * Open-source Sign in with ChatGPT flow.
+ * The loopback listener exists only during an explicit user sign-in attempt.
+ */
+class ChatGPTAuth(private val context: Context) {
+    private val http = OkHttpClient.Builder()
+        .callTimeout(45, TimeUnit.SECONDS)
+        .build()
+
+    data class Account(val email: String, val clientId: String)
+
+    private fun prefs() = EncryptedSharedPreferences.create(
+        context,
+        "gpt_mobile_secure",
+        MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build(),
+        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+    )
+
+    fun currentAccount(): Account? {
+        val p = prefs()
+        val email = p.getString("email", null) ?: return null
+        val clientId = p.getString("client_id", null) ?: return null
+        return Account(email, clientId)
+    }
+
+    fun signOut() {
+        prefs().edit().clear().apply()
+    }
+
+    suspend fun signIn(openBrowser: (String) -> Unit): Account = withContext(Dispatchers.IO) {
+        val p = prefs()
+        val hostId = p.getString("host_id", null) ?: "urn:uuid:${UUID.randomUUID()}".also {
+            p.edit().putString("host_id", it).apply()
+        }
+        val state = randomUrlSafe(32)
+        val nonce = randomUrlSafe(32)
+        val verifier = randomUrlSafe(64)
+        val challenge = Base64.getUrlEncoder().withoutPadding().encodeToString(
+            MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
+        )
+
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 180_000
+            val redirect = "http://127.0.0.1:${server.localPort}/auth/callback"
+            val params = linkedMapOf(
+                "client_id" to (p.getString("client_id", null) ?: "dynamic_agent_client"),
+                "response_type" to "code",
+                "redirect_uri" to redirect,
+                "scope" to "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+                "resource" to "https://api.openai.com/v1",
+                "state" to state,
+                "nonce" to nonce,
+                "code_challenge_method" to "S256",
+                "code_challenge" to challenge,
+                "ext_agent_host_id" to hostId
+            )
+            if (p.getString("client_id", null) == null) params["agent_name_hint"] = "GPT Mobile"
+            val url = "https://auth.openai.com/api/accounts/authorize?" +
+                params.entries.joinToString("&") { "${enc(it.key)}=${enc(it.value)}" }
+
+            withContext(Dispatchers.Main) {
+                openBrowser(url)
+            }
+
+            val callback = server.accept().use { socket ->
+                socket.soTimeout = 30_000
+                val input = socket.getInputStream().bufferedReader(Charsets.UTF_8)
+                val requestLine = input.readLine() ?: error("Пустой ответ авторизации")
+                while (input.readLine()?.isNotEmpty() == true) { /* consume headers */ }
+                val path = requestLine.split(" ").getOrNull(1) ?: error("Некорректный callback")
+                val query = Uri.parse("http://127.0.0.1$path")
+                val body = "<html><meta charset=utf-8><body>Авторизация завершена. Можно вернуться в GPT Mobile.</body></html>"
+                val bytes = body.toByteArray()
+                socket.getOutputStream().write(
+                    ("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray()
+                )
+                socket.getOutputStream().write(bytes)
+                socket.getOutputStream().flush()
+                query
+            }
+
+            require(callback.getQueryParameter("state") == state) { "Проверка OAuth state не пройдена" }
+            callback.getQueryParameter("error")?.let { error("OpenAI отклонил вход: $it") }
+            val code = callback.getQueryParameter("code") ?: error("OpenAI не вернул код авторизации")
+            val issuedClientId = callback.getQueryParameter("client_id")
+                ?: p.getString("client_id", null)
+                ?: error("OpenAI не вернул client_id регистрации")
+
+            val form = FormBody.Builder()
+                .add("grant_type", "authorization_code")
+                .add("code", code)
+                .add("redirect_uri", redirect)
+                .add("client_id", issuedClientId)
+                .add("code_verifier", verifier)
+                .add("resource", "https://api.openai.com/v1")
+                .build()
+            val tokenRequest = Request.Builder()
+                .url("https://auth.openai.com/api/accounts/oauth/token")
+                .post(form)
+                .build()
+            val tokenJson = http.newCall(tokenRequest).execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!response.isSuccessful) error("Не удалось получить токен (${response.code}): $raw")
+                JSONObject(raw)
+            }
+
+            val idToken = tokenJson.getString("id_token")
+            val claims = verifyIdToken(idToken, issuedClientId, nonce)
+            val scopes = tokenJson.optString("scope", "").split(" ").toSet()
+            require("chatgpt.tokens.use.direct" in scopes && "resource.invoke" in scopes) {
+                "Аккаунт не разрешил использование лимита ChatGPT для приложения."
+            }
+            val email = claims.optString("email", "ChatGPT account")
+            p.edit()
+                .putString("client_id", issuedClientId)
+                .putString("email", email)
+                .putString("id_token", idToken)
+                .putString("access_token", tokenJson.getString("access_token"))
+                .putString("refresh_token", tokenJson.getString("refresh_token"))
+                .putLong("expires_at", System.currentTimeMillis() + tokenJson.optLong("expires_in", 3600) * 1000)
+                .putString("scopes", scopes.joinToString(" "))
+                .apply()
+            Account(email, issuedClientId)
+        }
+    }
+
+    private fun verifyIdToken(token: String, clientId: String, expectedNonce: String): JSONObject {
+        val jwt = SignedJWT.parse(token)
+        val jwks = JWKSet.load(URL("https://auth.openai.com/.well-known/jwks.json"))
+        val key = jwks.getKeyByKeyId(jwt.header.keyID) as? RSAKey
+            ?: error("Не найден ключ подписи OpenAI")
+        require(jwt.verify(RSASSAVerifier(key.toRSAPublicKey()))) { "Недействительная подпись ID token" }
+        val claims = jwt.jwtClaimsSet
+        require(claims.issuer == "https://auth.openai.com") { "Неверный issuer ID token" }
+        require(claims.audience.contains(clientId)) { "Неверная audience ID token" }
+        require(claims.expirationTime?.time?.let { it > System.currentTimeMillis() } == true) { "ID token истёк" }
+        require(claims.getStringClaim("nonce") == expectedNonce) { "Неверный nonce ID token" }
+        return JSONObject(claims.toJSONObject().toJSONString())
+    }
+
+    private fun randomUrlSafe(bytes: Int): String {
+        val data = ByteArray(bytes)
+        SecureRandom().nextBytes(data)
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(data)
+    }
+
+    private fun enc(value: String) = URLEncoder.encode(value, "UTF-8")
+}
