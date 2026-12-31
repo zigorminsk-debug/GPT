@@ -1,26 +1,31 @@
 # GPT Mobile
 
-An independent Android client prototype built with Kotlin and Jetpack Compose.
+An independent Android client prototype using Kotlin and Jetpack Compose.
 
-## Current implementation
+## Implemented
 
-- Native Android chat shell (dark theme).
-- Open-source **Sign in with ChatGPT** authorization flow.
-- OAuth authorization is opened in the system browser, not an embedded WebView.
-- Loopback callback on `127.0.0.1`, PKCE S256, state and nonce checks.
-- ID-token signature and claims validation against OpenAI's published JWKS.
-- Encrypted local storage for account tokens using AndroidX Security Crypto.
-- Android APK debug build via GitHub Actions.
+- Native Android chat interface with dark theme.
+- OpenAI Sign in with ChatGPT for open-source clients.
+- OAuth authorization in the system browser with PKCE, state and nonce.
+- Loopback callback on `127.0.0.1` using the fixed `/auth/callback` path.
+- ID-token signature, issuer, audience, expiry and nonce validation.
+- Encrypted local storage for OAuth credentials.
+- Rotating refresh-token support and remote session revocation on sign-out.
+- Account connection status and account sign-out.
+- Account-specific model discovery from `GET /v1/models`.
+- Streaming text responses from `POST /v1/responses`.
+- `store: false` and `stream: true` on inference requests.
+- GitHub Actions debug APK build.
 
-## Important scope and limitations
+## Important limitations
 
-This app is not an official OpenAI app. Sign in with ChatGPT is separate from signing in to the ChatGPT website inside a WebView. The open-source plan-usage flow authorizes eligible Responses API requests; it does **not** expose ChatGPT conversation history, memory, custom GPTs, or every feature of the official ChatGPT app.
+This is not an official OpenAI app. Sign in with ChatGPT plan usage is available for eligible open-source/local apps and eligible Plus/Pro users who grant the separate plan-usage permission. It does not expose ChatGPT conversation history, memory, custom GPTs, or all features of the official ChatGPT app.
 
-The current commit implements the sign-in foundation only. Sending prompts, model discovery, token refresh, conversation persistence, voice, file uploads, and image generation are not yet implemented. Do not treat the current build as a finished ChatGPT client.
+Current app supports text chat and model selection. Conversation persistence, multiple chat threads, image generation, file upload, voice/realtime, tools, and full multimodal support are not implemented yet.
 
 ## Build
 
-Open the repository in Android Studio or run:
+Open in Android Studio or run:
 
 ```bash
 gradle :app:assembleDebug
@@ -28,17 +33,19 @@ gradle :app:assembleDebug
 
 GitHub Actions uploads the debug APK as the `GPT-Mobile-debug` artifact after each push to `main`.
 
-## Security notes
+## Security
 
-- OAuth uses a fresh state, nonce, and PKCE verifier for each attempt.
-- The app stores the issued dynamic client ID and credentials locally using encrypted preferences.
-- Tokens must never be logged, committed, or sent to a third party.
-- The app requests the ChatGPT plan-use scopes explicitly; the user can decline them.
-- Use only the public Responses API endpoint for plan-authorized inference.
+- OAuth uses fresh PKCE, state, and nonce values per authorization.
+- Access, refresh and ID tokens are stored in AndroidX encrypted preferences.
+- Refresh-token rotation is persisted after successful renewal.
+- Sign-out attempts remote refresh-token revocation and clears local credentials.
+- Tokens are never written to source control or app logs.
+- Inference uses only the public Responses API endpoint with `store: false`.
 
 ## Official documentation
 
-- [Sign in with ChatGPT — open-source usage](https://developers.openai.com/siwc/token-sharing-open-source)
+- [Open-source Sign in with ChatGPT overview](https://developers.openai.com/siwc/token-sharing-open-source)
 - [Registration and sign-in](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
+- [Accounts and sessions](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions)
 - [Models and inference](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
-- [Android/iOS OAuth guidance](https://developers.openai.com/siwc/native-mobile)
+- [Native mobile sign-in guidance](https://developers.openai.com/siwc/native-mobile)
