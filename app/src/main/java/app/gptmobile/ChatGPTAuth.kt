@@ -163,7 +163,7 @@ class ChatGPTAuth(private val context: Context) {
         require(claims.audience.contains(clientId)) { "Неверная audience ID token" }
         require(claims.expirationTime?.time?.let { it > System.currentTimeMillis() } == true) { "ID token истёк" }
         require(claims.getStringClaim("nonce") == expectedNonce) { "Неверный nonce ID token" }
-        return JSONObject(claims.toJSONObject().toJSONString())
+        return JSONObject(claims.toJSONObject())
     }
 
     private fun randomUrlSafe(bytes: Int): String {
