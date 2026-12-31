@@ -54,8 +54,68 @@ class ChatGPTAuth(private val context: Context) {
         return Account(email, clientId)
     }
 
-    fun signOut() {
-        prefs().edit().clear().apply()
+    suspend fun getValidAccessToken(): String = refreshMutex.withLock {
+        val p = prefs()
+        val current = p.getString("access_token", null) ?: error("Сначала войди через ChatGPT.")
+        if (System.currentTimeMillis() < p.getLong("expires_at", 0L) - 60_000L) return@withLock current
+        val refresh = p.getString("refresh_token", null) ?: error("Сессия истекла. Войди через ChatGPT снова.")
+        val clientId = p.getString("client_id", null) ?: error("Не найден client ID.")
+        val form = FormBody.Builder()
+            .add("grant_type", "refresh_token")
+            .add("refresh_token", refresh)
+            .add("client_id", clientId)
+            .add("resource", "https://api.openai.com/v1")
+            .build()
+        val request = Request.Builder()
+            .url("https://auth.openai.com/api/accounts/oauth/token")
+            .post(form)
+            .build()
+        val data = http.newCall(request).execute().use { response ->
+            val raw = response.body?.string().orEmpty()
+            if (!response.isSuccessful) error("Не удалось обновить сессию (${response.code}). Войди снова.")
+            JSONObject(raw)
+        }
+        val access = data.getString("access_token")
+        val editor = p.edit()
+            .putString("access_token", access)
+            .putLong("expires_at", System.currentTimeMillis() + data.optLong("expires_in", 3600) * 1000)
+        if (data.has("refresh_token")) editor.putString("refresh_token", data.getString("refresh_token"))
+        if (data.has("id_token")) editor.putString("id_token", data.getString("id_token"))
+        editor.apply()
+        access
+    }
+
+    suspend fun signOut(): Boolean = withContext(Dispatchers.IO) {
+        val p = prefs()
+        val refresh = p.getString("refresh_token", null)
+        val clientId = p.getString("client_id", null)
+        var revoked = false
+        if (!refresh.isNullOrBlank() && !clientId.isNullOrBlank()) {
+            runCatching {
+                val metadataRequest = Request.Builder()
+                    .url("https://auth.openai.com/.well-known/openid-configuration")
+                    .get().build()
+                val endpoint = http.newCall(metadataRequest).execute().use { response ->
+                    if (!response.isSuccessful) error("OAuth metadata unavailable")
+                    JSONObject(response.body?.string().orEmpty()).getString("revocation_endpoint")
+                }
+                val form = FormBody.Builder()
+                    .add("token", refresh)
+                    .add("token_type_hint", "refresh_token")
+                    .add("client_id", clientId)
+                    .build()
+                val revokeRequest = Request.Builder().url(endpoint).post(form).build()
+                http.newCall(revokeRequest).execute().use { response ->
+                    if (!response.isSuccessful) error("Remote revocation failed")
+                    revoked = true
+                }
+            }
+        }
+        // Keep host_id and client_id so the same registration can be reauthorized later.
+        p.edit().remove("email").remove("subject").remove("id_token")
+            .remove("access_token").remove("refresh_token").remove("expires_at")
+            .remove("scopes").apply()
+        revoked
     }
 
     suspend fun signIn(openBrowser: (String) -> Unit): Account = withContext(Dispatchers.IO) {
@@ -113,8 +173,12 @@ class ChatGPTAuth(private val context: Context) {
             require(callback.getQueryParameter("state") == state) { "Проверка OAuth state не пройдена" }
             callback.getQueryParameter("error")?.let { error("OpenAI отклонил вход: $it") }
             val code = callback.getQueryParameter("code") ?: error("OpenAI не вернул код авторизации")
-            val issuedClientId = callback.getQueryParameter("client_id")
-                ?: p.getString("client_id", null)
+            val savedClientId = p.getString("client_id", null)
+            val callbackClientId = callback.getQueryParameter("client_id")
+            if (savedClientId != null && callbackClientId != null && savedClientId != callbackClientId) {
+                error("OpenAI вернул другой client_id для существующего подключения.")
+            }
+            val issuedClientId = callbackClientId ?: savedClientId
                 ?: error("OpenAI не вернул client_id регистрации")
 
             val form = FormBody.Builder()
@@ -141,10 +205,13 @@ class ChatGPTAuth(private val context: Context) {
             require("chatgpt.tokens.use.direct" in scopes && "resource.invoke" in scopes) {
                 "Аккаунт не разрешил использование лимита ChatGPT для приложения."
             }
-            val email = claims.optString("email", "ChatGPT account")\n            val subject = claims.optString("sub")\n            require(subject.isNotBlank()) { "В ID token отсутствует subject." }
+            val email = claims.optString("email", "ChatGPT account")
+            val subject = claims.optString("sub")
+            require(subject.isNotBlank()) { "В ID token отсутствует subject." }\n            val subject = claims.optString("sub")\n            require(subject.isNotBlank()) { "В ID token отсутствует subject." }
             p.edit()
                 .putString("client_id", issuedClientId)
-                .putString("email", email)\n                .putString("subject", subject)
+                .putString("email", email)
+                .putString("subject", subject)\n                .putString("subject", subject)
                 .putString("id_token", idToken)
                 .putString("access_token", tokenJson.getString("access_token"))
                 .putString("refresh_token", tokenJson.getString("refresh_token"))
