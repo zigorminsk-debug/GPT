@@ -160,12 +160,16 @@ class ChatGPTAuth(private val context: Context) {
                 while (input.readLine()?.isNotEmpty() == true) { /* consume headers */ }
                 val path = requestLine.split(" ").getOrNull(1) ?: error("Некорректный callback")
                 val query = Uri.parse("http://127.0.0.1$path")
-                val body = "<html><meta charset=utf-8><body>Авторизация завершена. Можно вернуться в GPT Mobile.</body></html>"
-                val bytes = body.toByteArray()
+                require(query.getQueryParameter("state") == state) { "Проверка OAuth state не пройдена" }
+                query.getQueryParameter("error")?.let { error("OpenAI отклонил вход: $it") }
+                require(!query.getQueryParameter("code").isNullOrBlank()) { "OpenAI не вернул код авторизации" }
+
+                // Use a top-level Android intent redirect instead of JavaScript. Chrome may
+                // block script-driven intent launches from an OAuth callback page.
+                val appReturn = "intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end"
                 socket.getOutputStream().write(
-                    ("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray()
+                    ("HTTP/1.1 302 Found\r\nLocation: $appReturn\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").toByteArray()
                 )
-                socket.getOutputStream().write(bytes)
                 socket.getOutputStream().flush()
                 query
             }

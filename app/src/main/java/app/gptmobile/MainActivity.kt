@@ -22,6 +22,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 
@@ -30,17 +32,25 @@ private data class ChatMessage(val id: Long, val text: String, val fromUser: Boo
 class MainActivity : ComponentActivity() {
     private val auth by lazy { ChatGPTAuth(applicationContext) }
     private val api by lazy { ChatGPTApi(auth) }
+    private val uiPrefs by lazy { getSharedPreferences("gpt_mobile_ui", MODE_PRIVATE) }
     private var account by mutableStateOf<ChatGPTAuth.Account?>(null)
     private var signingIn by mutableStateOf(false)
     private var sending by mutableStateOf(false)
     private var status by mutableStateOf<String?>(null)
     private var models by mutableStateOf<List<GPTModel>>(emptyList())
+    private var loadingModels = false
     private var selectedModel by mutableStateOf("")
     private var messages by mutableStateOf(listOf<ChatMessage>())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        hideStatusBar()
         account = runCatching { auth.currentAccount() }.getOrNull()
+        selectedModel = uiPrefs.getString("selected_model", "").orEmpty()
+        models = readCachedModels()
+        if (account != null && hasFreshModelCache()) {
+            status = "Подключено: ${account?.email}. Модели восстановлены."
+        }
         setContent {
             GPTMobileApp(
                 account = account,
@@ -52,13 +62,57 @@ class MainActivity : ComponentActivity() {
                 messages = messages,
                 onSignIn = ::startSignIn,
                 onSignOut = ::startSignOut,
-                onRefreshModels = ::loadModels,
-                onSelectModel = { selectedModel = it },
+                onRefreshModels = { loadModels(forceRefresh = true) },
+                onSelectModel = {
+                    selectedModel = it
+                    uiPrefs.edit().putString("selected_model", it).apply()
+                },
                 onSend = ::sendMessage,
                 onNewChat = { messages = emptyList() }
             )
         }
-        if (account != null) loadModels()
+        if (account != null && !hasFreshModelCache()) loadModels()
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.action == android.content.Intent.ACTION_VIEW &&
+            intent.data?.scheme == "gptmobile" &&
+            intent.data?.host == "auth-complete"
+        ) {
+            hideStatusBar()
+            status = "Возвращаемся в GPT Mobile…"
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideStatusBar()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun hideStatusBar() {
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            hide(WindowInsetsCompat.Type.statusBars())
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+    }
+
+    private fun readCachedModels(): List<GPTModel> = runCatching {
+        val json = org.json.JSONArray(uiPrefs.getString("cached_models", "[]"))
+        buildList {
+            for (i in 0 until json.length()) {
+                val item = json.optJSONObject(i) ?: continue
+                val slug = item.optString("slug")
+                if (slug.isNotBlank()) add(GPTModel(slug, item.optString("name", slug)))
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    private fun hasFreshModelCache(): Boolean {
+        val savedAt = uiPrefs.getLong("models_cached_at", 0L)
+        return models.isNotEmpty() && System.currentTimeMillis() - savedAt < 6 * 60 * 60 * 1000L
     }
 
     private fun startSignIn() {
@@ -85,6 +139,7 @@ class MainActivity : ComponentActivity() {
             val remoteRevoked = runCatching { auth.signOut() }.getOrDefault(false)
             account = null
             models = emptyList()
+            uiPrefs.edit().remove("cached_models").remove("models_cached_at").remove("selected_model").apply()
             selectedModel = ""
             messages = emptyList()
             status = if (remoteRevoked) "Сессия ChatGPT отключена." else
@@ -92,18 +147,30 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun loadModels() {
-        if (account == null) return
+    private fun loadModels(forceRefresh: Boolean = false) {
+        if (account == null || loadingModels) return
+        if (!forceRefresh && hasFreshModelCache()) return
+        loadingModels = true
         lifecycleScope.launch {
             try {
                 models = api.listModels()
+                val cached = org.json.JSONArray().apply {
+                    models.forEach { model ->
+                        put(org.json.JSONObject().put("slug", model.slug).put("name", model.name))
+                    }
+                }
+                uiPrefs.edit().putString("cached_models", cached.toString())
+                    .putLong("models_cached_at", System.currentTimeMillis()).apply()
                 if (selectedModel.isBlank() || models.none { it.slug == selectedModel }) {
                     selectedModel = models.firstOrNull()?.slug.orEmpty()
+                    uiPrefs.edit().putString("selected_model", selectedModel).apply()
                 }
                 status = if (models.isEmpty()) "Для этого подключения модели не доступны." else
                     "Подключено: ${account?.email}. Модели загружены."
             } catch (e: Exception) {
                 status = e.message ?: "Не удалось загрузить модели."
+            } finally {
+                loadingModels = false
             }
         }
     }
