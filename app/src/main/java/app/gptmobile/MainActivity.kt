@@ -1,10 +1,10 @@
 package app.gptmobile
 
-import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -68,7 +68,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             try {
                 account = auth.signIn { url ->
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    CustomTabsIntent.Builder().build().launchUrl(this@MainActivity, Uri.parse(url))
                 }
                 status = "Аккаунт подключён. Загружаю доступные модели…"
                 loadModels()
