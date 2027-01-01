@@ -1,5 +1,6 @@
 package app.gptmobile
 
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -41,6 +42,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         account = runCatching { auth.currentAccount() }.getOrNull()
+        val launchedByAuthReturn = isAuthCompleteIntent(intent)
         setContent {
             GPTMobileApp(
                 account = account,
@@ -51,6 +53,7 @@ class MainActivity : ComponentActivity() {
                 selectedModel = selectedModel,
                 messages = messages,
                 onSignIn = ::startSignIn,
+                onCancelSignIn = ::cancelSignIn,
                 onSignOut = ::startSignOut,
                 onRefreshModels = ::loadModels,
                 onSelectModel = { selectedModel = it },
@@ -58,8 +61,26 @@ class MainActivity : ComponentActivity() {
                 onNewChat = { messages = emptyList() }
             )
         }
+        if (launchedByAuthReturn && account == null) {
+            status = "Вход не завершился. Нажмите «Продолжить с ChatGPT» ещё раз."
+        }
         if (account != null) loadModels()
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (isAuthCompleteIntent(intent)) {
+            // Возврат из OAuth: браузер уже закрылся, забираем управление обратно.
+            signingIn = false
+            status = "Вход завершён, сохраняю сессию…"
+        }
+    }
+
+    private fun isAuthCompleteIntent(intent: Intent?): Boolean =
+        intent?.action == Intent.ACTION_VIEW &&
+            intent.data?.scheme == "gptmobile" &&
+            intent.data?.host == "auth-complete"
 
     private fun startSignIn() {
         if (signingIn) return
@@ -67,17 +88,35 @@ class MainActivity : ComponentActivity() {
         status = "Открой системный браузер и подтверди доступ к ChatGPT."
         lifecycleScope.launch {
             try {
-                account = auth.signIn { url ->
-                    CustomTabsIntent.Builder().build().launchUrl(this@MainActivity, Uri.parse(url))
-                }
+                account = auth.signIn(
+                    openBrowser = { url ->
+                        val tab = CustomTabsIntent.Builder()
+                            .setColorScheme(CustomTabsIntent.COLOR_SCHEME_DARK)
+                            .setUrlBarHidingEnabled(true)
+                            .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
+                            .build()
+                        tab.launchUrl(this@MainActivity, Uri.parse(url))
+                    },
+                    onStep = { step -> runOnUiThread { status = step } }
+                )
                 status = "Аккаунт подключён. Загружаю доступные модели…"
                 loadModels()
+            } catch (e: SignInCancelledException) {
+                status = "Вход отменён. Можно начать заново."
+            } catch (e: java.net.SocketTimeoutException) {
+                status = "Время ожидания входа истекло. Попробуйте ещё раз — экран согласия можно открыть заново."
             } catch (e: Exception) {
                 status = e.message ?: "Не удалось выполнить вход."
             } finally {
                 signingIn = false
             }
         }
+    }
+
+    private fun cancelSignIn() {
+        if (!signingIn) return
+        auth.cancelPendingSignIn()
+        status = "Вход отменён. Можно начать заново."
     }
 
     private fun startSignOut() {
@@ -138,6 +177,7 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
 }
 
 @Composable
@@ -150,6 +190,7 @@ private fun GPTMobileApp(
     selectedModel: String,
     messages: List<ChatMessage>,
     onSignIn: () -> Unit,
+    onCancelSignIn: () -> Unit,
     onSignOut: () -> Unit,
     onRefreshModels: () -> Unit,
     onSelectModel: (String) -> Unit,
@@ -164,7 +205,7 @@ private fun GPTMobileApp(
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             ChatHome(
                 account, signingIn, sending, status, models, selectedModel, messages,
-                onSignIn, onSignOut, onRefreshModels, onSelectModel, onSend, onNewChat
+                onSignIn, onCancelSignIn, onSignOut, onRefreshModels, onSelectModel, onSend, onNewChat
             )
         }
     }
@@ -180,6 +221,7 @@ private fun ChatHome(
     selectedModel: String,
     messages: List<ChatMessage>,
     onSignIn: () -> Unit,
+    onCancelSignIn: () -> Unit,
     onSignOut: () -> Unit,
     onRefreshModels: () -> Unit,
     onSelectModel: (String) -> Unit,
@@ -213,6 +255,11 @@ private fun ChatHome(
                     Text("Вход откроется в системном браузере OpenAI. Разрешение на использование плана ChatGPT запрашивается отдельно.")
                     Button(onClick = onSignIn, enabled = !signingIn) {
                         Text(if (signingIn) "Ожидаю подтверждения…" else "Продолжить с ChatGPT")
+                    }
+                    if (signingIn) {
+                        TextButton(onClick = onCancelSignIn) {
+                            Text("Отменить вход", color = Color(0xFF9AA3A8))
+                        }
                     }
                 }
             }

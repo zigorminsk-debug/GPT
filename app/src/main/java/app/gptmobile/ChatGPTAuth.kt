@@ -31,6 +31,8 @@ import java.util.concurrent.TimeUnit
  * Open-source Sign in with ChatGPT flow.
  * The loopback listener exists only during an explicit user sign-in attempt.
  */
+class SignInCancelledException : Exception("Вход отменён пользователем")
+
 class ChatGPTAuth(private val context: Context) {
     private val http = OkHttpClient.Builder()
         .callTimeout(45, TimeUnit.SECONDS)
@@ -38,6 +40,15 @@ class ChatGPTAuth(private val context: Context) {
 
     data class Account(val email: String, val clientId: String)
     private val refreshMutex = Mutex()
+
+    @Volatile private var cancelled = false
+    @Volatile private var activeListener: ServerSocket? = null
+
+    /** Закрывает loopback-слушатель и прерывает ожидающий вход из другого потока. */
+    fun cancelPendingSignIn() {
+        cancelled = true
+        runCatching { activeListener?.close() }
+    }
 
     private fun prefs() = EncryptedSharedPreferences.create(
         context,
@@ -118,7 +129,7 @@ class ChatGPTAuth(private val context: Context) {
         revoked
     }
 
-    suspend fun signIn(openBrowser: (String) -> Unit): Account = withContext(Dispatchers.IO) {
+    suspend fun signIn(openBrowser: (String) -> Unit, onStep: (String) -> Unit = {}): Account = withContext(Dispatchers.IO) {
         val p = prefs()
         val hostId = p.getString("host_id", null) ?: "urn:uuid:${UUID.randomUUID()}".also {
             p.edit().putString("host_id", it).apply()
@@ -130,11 +141,19 @@ class ChatGPTAuth(private val context: Context) {
             MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
         )
 
+        cancelled = false
+        try {
         ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { server ->
-            server.soTimeout = 180_000
+            // Окно ожидания колбэка должно пережить чтение экрана согласия и подписание.
+            // Дефолтные 3 минуты убивали слушатель ДО того, как пользователь успевал
+            // нажать «Подключить» — браузер после авторизации упирался в мёртвый порт.
+            server.soTimeout = 15 * 60 * 1000
+            activeListener = server
+            onStep("Слушаю колбэк на 127.0.0.1:" + server.localPort + "…")
             val redirect = "http://127.0.0.1:${server.localPort}/auth/callback"
+            val savedClientId = p.getString("client_id", null)
             val params = linkedMapOf(
-                "client_id" to (p.getString("client_id", null) ?: "dynamic_agent_client"),
+                "client_id" to (savedClientId ?: "dynamic_agent_client"),
                 "response_type" to "code",
                 "redirect_uri" to redirect,
                 "scope" to "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
@@ -145,45 +164,139 @@ class ChatGPTAuth(private val context: Context) {
                 "code_challenge" to challenge,
                 "ext_agent_host_id" to hostId
             )
-            if (p.getString("client_id", null) == null) params["agent_name_hint"] = "GPT Mobile"
+            if (savedClientId == null) {
+                params["agent_name_hint"] = "GPT Mobile"
+            } else {
+                // Повторная авторизация: id_token_hint идентифицирует аккаунт и по
+                // документации SIWC пропускает выбор аккаунта/consent — без него
+                // каждый вход выглядел как полная повторная авторизация.
+                p.getString("id_token", null)?.takeIf { it.isNotBlank() }
+                    ?.let { params["id_token_hint"] = it }
+                p.getString("email", null)?.takeIf { it.isNotBlank() }
+                    ?.let { params["login_hint"] = it }
+            }
             val url = "https://auth.openai.com/api/accounts/authorize?" +
                 params.entries.joinToString("&") { "${enc(it.key)}=${enc(it.value)}" }
 
+            onStep("Открываю браузер…")
             withContext(Dispatchers.Main) {
                 openBrowser(url)
             }
 
-            // Ignore browser resource requests and wait for the actual OAuth callback.
+            // Chrome (Local/Private Network Access): публичная страница не может
+            // обратиться к loopback без разрешения и CORS-префлайта. Если сервер не
+            // отвечает на OPTIONS-preflight с Access-Control-Allow-Private-Network,
+            // fetch авторизации блокируется ещё до доставки кода — спиннер висит вечно,
+            // хотя OpenAI одобрил вход (отсюда письма о подключении). Поэтому:
+            //  - OPTIONS -> 204 с CORS/PNA-заголовками (это НЕ callback);
+            //  - GET /auth/callback -> 200 HTML-страница завершения с CORS/PNA-заголовками
+            //    и автовозвратом в приложение (мета-refresh -> intent://), которая
+            //    читается и как страница навигации, и как ответ fetch().
             var callback: Uri? = null
             while (callback == null) {
-                val query = server.accept().use { socket ->
-                    socket.soTimeout = 30_000
-                    val input = socket.getInputStream().bufferedReader(Charsets.UTF_8)
-                    val requestLine = input.readLine() ?: error("Пустой ответ авторизации")
-                    while (input.readLine()?.isNotEmpty() == true) { /* consume headers */ }
-                    val requestTarget = requestLine.split(" ").getOrNull(1)
-                        ?: error("Некорректный callback")
-                    val uri = Uri.parse("http://127.0.0.1$requestTarget")
-                    val isCallback = uri.path == "/auth/callback"
-                    val body = if (isCallback) {
-                        "<html><meta charset=utf-8><body>Авторизация завершена. Можно вернуться в GPT Mobile.</body></html>"
-                    } else ""
-                    val bytes = body.toByteArray()
-                    val statusLine = if (isCallback) "HTTP/1.1 200 OK" else "HTTP/1.1 204 No Content"
-                    socket.getOutputStream().write(
-                        ("$statusLine\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray()
-                    )
-                    socket.getOutputStream().write(bytes)
-                    socket.getOutputStream().flush()
-                    if (isCallback) uri else null
+                val query = try {
+                    server.accept().use { socket ->
+                        socket.soTimeout = 30_000
+                        val input = socket.getInputStream().bufferedReader(Charsets.UTF_8)
+                        val requestLine = input.readLine() ?: error("Пустой ответ авторизации")
+                        val method = requestLine.substringBefore(' ').trim().uppercase()
+                        var origin = "*"
+                        var requestedHeaders = "*"
+                        while (true) {
+                            val line = input.readLine() ?: break
+                            if (line.isEmpty()) break
+                            val idx = line.indexOf(':')
+                            if (idx > 0) {
+                                val key = line.substring(0, idx).trim().lowercase()
+                                val value = line.substring(idx + 1).trim()
+                                when (key) {
+                                    "origin" -> origin = value.ifBlank { "*" }
+                                    "access-control-request-headers" -> requestedHeaders = value.ifBlank { "*" }
+                                }
+                            }
+                        }
+                        val requestTarget = requestLine.split(" ").getOrNull(1)
+                            ?: error("Некорректный callback")
+                        val uri = Uri.parse("http://127.0.0.1$requestTarget")
+                        // OPTIONS-preflight не является callback'ом — он лишь открывает доступ.
+                        val isCallback = uri.path == "/auth/callback" && method != "OPTIONS"
+                        val output = socket.getOutputStream()
+                        when {
+                            method == "OPTIONS" -> {
+                                val response = "HTTP/1.1 204 No Content\r\n" +
+                                    "Access-Control-Allow-Origin: $origin\r\n" +
+                                    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
+                                    "Access-Control-Allow-Headers: $requestedHeaders\r\n" +
+                                    "Access-Control-Allow-Private-Network: true\r\n" +
+                                    "Access-Control-Max-Age: 3600\r\n" +
+                                    "Content-Length: 0\r\nConnection: close\r\n\r\n"
+                                output.write(response.toByteArray(Charsets.UTF_8))
+                            }
+                            isCallback -> {
+                                val appReturn = "intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end"
+                                val oauthError = uri.getQueryParameter("error")?.let(::escHtml)
+                                val oauthErrorCode = (uri.getQueryParameter("error_code")
+                                    ?: uri.getQueryParameter("error_description"))?.let(::escHtml)
+                                val body = if (oauthError == null) {
+                                    "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">" +
+                                        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+                                        "<title>GPT Mobile</title>" +
+                                        "<meta http-equiv=\"refresh\" content=\"0;url=$appReturn\">" +
+                                        "</head><body style=\"background:#101214;color:#E6ECE9;font-family:sans-serif;" +
+                                        "display:flex;height:100vh;margin:0;align-items:center;justify-content:center\">" +
+                                        "<div style=\"text-align:center\"><h2>Вход подтверждён</h2>" +
+                                        "<p>Возвращаемся в GPT Mobile…</p>" +
+                                        "<p><a style=\"color:#9CCDBB\" href=\"$appReturn\">Открыть GPT Mobile</a></p>" +
+                                        "<script>location.replace(\"$appReturn\")</script></div></body></html>"
+                                } else {
+                                    // Ошибка авторизации (например invalid_state): честно показать код,
+                                    // без ложного «подтверждён» и без автоперехода в приложение.
+                                    "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">" +
+                                        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+                                        "<title>GPT Mobile</title>" +
+                                        "</head><body style=\"background:#101214;color:#E6ECE9;font-family:sans-serif;" +
+                                        "display:flex;height:100vh;margin:0;align-items:center;justify-content:center\">" +
+                                        "<div style=\"text-align:center;max-width:90%\"><h2>Вход не завершён</h2>" +
+                                        "<p>OpenAI вернул ошибку: <b>${oauthError}</b>" +
+                                        (if (oauthErrorCode != null) " (${oauthErrorCode})" else "") +
+                                        "</p><p>Закройте окно, вернитесь в GPT Mobile и начните вход заново.</p>" +
+                                        "<p><a style=\"color:#9CCDBB\" href=\"$appReturn\">Открыть GPT Mobile</a></p>" +
+                                        "</div></body></html>"
+                                }
+                                val bytes = body.toByteArray(Charsets.UTF_8)
+                                val response = "HTTP/1.1 200 OK\r\n" +
+                                    "Content-Type: text/html; charset=utf-8\r\n" +
+                                    "Access-Control-Allow-Origin: *\r\n" +
+                                    "Access-Control-Allow-Private-Network: true\r\n" +
+                                    "Cache-Control: no-store\r\n" +
+                                    "Content-Length: ${bytes.size}\r\n" +
+                                    "Connection: close\r\n\r\n"
+                                output.write(response.toByteArray(Charsets.UTF_8))
+                                output.write(bytes)
+                            }
+                            else -> {
+                                // favicon.ico и прочие служебные запросы браузера игнорируем.
+                                val response = "HTTP/1.1 204 No Content\r\n" +
+                                    "Access-Control-Allow-Origin: *\r\n" +
+                                    "Access-Control-Allow-Private-Network: true\r\n" +
+                                    "Content-Length: 0\r\nConnection: close\r\n\r\n"
+                                output.write(response.toByteArray(Charsets.UTF_8))
+                            }
+                        }
+                        output.flush()
+                        if (isCallback) uri else null
+                    }
+                } catch (e: Exception) {
+                    if (cancelled) throw SignInCancelledException()
+                    throw e
                 }
                 if (query != null) callback = query
             }
+            onStep("Колбэк получен. Проверяю state…")
             val callbackUri = callback ?: error("OAuth callback не получен")
             require(callbackUri.getQueryParameter("state") == state) { "Проверка OAuth state не пройдена" }
             callbackUri.getQueryParameter("error")?.let { error("OpenAI отклонил вход: $it") }
             val code = callbackUri.getQueryParameter("code") ?: error("OpenAI не вернул код авторизации")
-            val savedClientId = p.getString("client_id", null)
             val callbackClientId = callbackUri.getQueryParameter("client_id")
             if (savedClientId != null && callbackClientId != null && savedClientId != callbackClientId) {
                 error("OpenAI вернул другой client_id для существующего подключения.")
@@ -199,6 +312,7 @@ class ChatGPTAuth(private val context: Context) {
                 .add("code_verifier", verifier)
                 .add("resource", "https://api.openai.com/v1")
                 .build()
+            onStep("Обмениваю код на токены…")
             val tokenRequest = Request.Builder()
                 .url("https://auth.openai.com/api/accounts/oauth/token")
                 .post(form)
@@ -209,6 +323,7 @@ class ChatGPTAuth(private val context: Context) {
                 JSONObject(raw)
             }
 
+            onStep("Проверяю подпись ID token…")
             val idToken = tokenJson.getString("id_token")
             val claims = verifyIdToken(idToken, issuedClientId, nonce)
             val scopes = tokenJson.optString("scope", "").split(" ").toSet()
@@ -230,7 +345,16 @@ class ChatGPTAuth(private val context: Context) {
                 .apply()
             Account(email, issuedClientId)
         }
+        } finally {
+            activeListener = null
+        }
     }
+
+    private fun escHtml(v: String): String = v
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
 
     private fun verifyIdToken(token: String, clientId: String, expectedNonce: String): JSONObject {
         val jwt = SignedJWT.parse(token)

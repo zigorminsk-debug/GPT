@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Тёмная тема под тёмный Compose UI: системный статус-бар не светится белым. -->
+    <style name="Theme.GPTMobile" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#101214</item>
+        <item name="android:navigationBarColor">#101214</item>
+        <item name="android:windowBackground">#101214</item>
+    </style>
+</resources>

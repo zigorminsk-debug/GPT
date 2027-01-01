@@ -17,8 +17,8 @@ android {
         applicationId = "app.gptmobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.3.1"
+        versionCode = 12
+        versionName = "0.4.5"
     }
     signingConfigs {
         if (hasReleaseSigning) {
