@@ -168,7 +168,7 @@ class ChatGPTAuth(private val context: Context) {
                 // block script-driven intent launches from an OAuth callback page.
                 val appReturn = "intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end"
                 socket.getOutputStream().write(
-                    ("HTTP/1.1 302 Found\\r\\nLocation: $appReturn\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n").toByteArray()
+                    ("HTTP/1.1 302 Found\r\nLocation: $appReturn\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").toByteArray()
                 )
                 socket.getOutputStream().flush()
                 query
