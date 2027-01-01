@@ -131,7 +131,10 @@ class ChatGPTAuth(private val context: Context) {
         )
 
         ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { server ->
-            server.soTimeout = 180_000
+            // Окно ожидания колбэка должно пережить чтение экрана согласия и подписание.
+            // Дефолтные 3 минуты убивали слушатель ДО того, как пользователь успевал
+            // нажать «Подключить» — браузер после авторизации упирался в мёртвый порт.
+            server.soTimeout = 15 * 60 * 1000
             val redirect = "http://127.0.0.1:${server.localPort}/auth/callback"
             val params = linkedMapOf(
                 "client_id" to (p.getString("client_id", null) ?: "dynamic_agent_client"),

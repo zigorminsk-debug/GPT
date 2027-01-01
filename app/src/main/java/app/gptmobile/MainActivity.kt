@@ -122,6 +122,8 @@ class MainActivity : ComponentActivity() {
                 }
                 status = "Аккаунт подключён. Загружаю доступные модели…"
                 loadModels()
+            } catch (e: java.net.SocketTimeoutException) {
+                status = "Время ожидания входа истекло. Попробуйте ещё раз — экран согласия можно открыть заново."
             } catch (e: Exception) {
                 status = e.message ?: "Не удалось выполнить вход."
             } finally {
@@ -193,7 +195,7 @@ class MainActivity : ComponentActivity() {
 
     private companion object {
         const val SIGNIN_PENDING_SINCE = "signin_pending_since"
-        const val SIGNIN_PENDING_TTL_MS = 10 * 60 * 1000L
+        const val SIGNIN_PENDING_TTL_MS = 15 * 60 * 1000L
     }
 }
 
