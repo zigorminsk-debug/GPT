@@ -130,7 +130,7 @@ class ChatGPTAuth(private val context: Context) {
             MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
         )
 
-        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+        ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { server ->
             server.soTimeout = 180_000
             val redirect = "http://127.0.0.1:${server.localPort}/auth/callback"
             val params = linkedMapOf(
@@ -153,23 +153,31 @@ class ChatGPTAuth(private val context: Context) {
                 openBrowser(url)
             }
 
-            val callback = server.accept().use { socket ->
-                socket.soTimeout = 30_000
-                val input = socket.getInputStream().bufferedReader(Charsets.UTF_8)
-                val requestLine = input.readLine() ?: error("Пустой ответ авторизации")
-                while (input.readLine()?.isNotEmpty() == true) { /* consume headers */ }
-                val path = requestLine.split(" ").getOrNull(1) ?: error("Некорректный callback")
-                val query = Uri.parse("http://127.0.0.1$path")
-                val body = "<html><meta charset=utf-8><body>Авторизация завершена. Можно вернуться в GPT Mobile.</body></html>"
-                val bytes = body.toByteArray()
-                socket.getOutputStream().write(
-                    ("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray()
-                )
-                socket.getOutputStream().write(bytes)
-                socket.getOutputStream().flush()
-                query
+            // Ignore browser resource requests and wait for the actual OAuth callback.
+            val callback = while (true) {
+                val query = server.accept().use { socket ->
+                    socket.soTimeout = 30_000
+                    val input = socket.getInputStream().bufferedReader(Charsets.UTF_8)
+                    val requestLine = input.readLine() ?: error("Пустой ответ авторизации")
+                    while (input.readLine()?.isNotEmpty() == true) { /* consume headers */ }
+                    val requestTarget = requestLine.split(" ").getOrNull(1)
+                        ?: error("Некорректный callback")
+                    val uri = Uri.parse("http://127.0.0.1$requestTarget")
+                    val isCallback = uri.path == "/auth/callback"
+                    val body = if (isCallback) {
+                        "<html><meta charset=utf-8><body>Авторизация завершена. Можно вернуться в GPT Mobile.</body></html>"
+                    } else ""
+                    val bytes = body.toByteArray()
+                    val statusLine = if (isCallback) "HTTP/1.1 200 OK" else "HTTP/1.1 204 No Content"
+                    socket.getOutputStream().write(
+                        ("$statusLine\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray()
+                    )
+                    socket.getOutputStream().write(bytes)
+                    socket.getOutputStream().flush()
+                    if (isCallback) uri else null
+                }
+                if (query != null) break query
             }
-
             require(callback.getQueryParameter("state") == state) { "Проверка OAuth state не пройдена" }
             callback.getQueryParameter("error")?.let { error("OpenAI отклонил вход: $it") }
             val code = callback.getQueryParameter("code") ?: error("OpenAI не вернул код авторизации")
