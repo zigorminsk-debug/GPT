@@ -234,10 +234,9 @@ class ChatGPTAuth(private val context: Context) {
                             }
                             isCallback -> {
                                 val appReturn = "intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end"
-                                fun esc(v: String) = v.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace(""", "&quot;")
-                                val oauthError = uri.getQueryParameter("error")?.let(::esc)
+                                val oauthError = uri.getQueryParameter("error")?.let(::escHtml)
                                 val oauthErrorCode = (uri.getQueryParameter("error_code")
-                                    ?: uri.getQueryParameter("error_description"))?.let(::esc)
+                                    ?: uri.getQueryParameter("error_description"))?.let(::escHtml)
                                 val body = if (oauthError == null) {
                                     "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">" +
                                         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
@@ -350,6 +349,12 @@ class ChatGPTAuth(private val context: Context) {
             activeListener = null
         }
     }
+
+    private fun escHtml(v: String): String = v
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
 
     private fun verifyIdToken(token: String, clientId: String, expectedNonce: String): JSONObject {
         val jwt = SignedJWT.parse(token)
