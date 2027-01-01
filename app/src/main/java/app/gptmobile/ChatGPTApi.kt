@@ -39,13 +39,19 @@ class ChatGPTApi(private val auth: ChatGPTAuth) {
                         throw apiError(response.code, raw)
                     }
                     val root = JSONObject(raw)
-                    val models = root.optJSONArray("models") ?: JSONArray()
+                    // The public /v1/models schema uses "data" with id/name.
+                    // Some ChatGPT account endpoints expose "models" with slug/display_name.
+                    val models = root.optJSONArray("data") ?: root.optJSONArray("models") ?: JSONArray()
                     buildList {
                         for (i in 0 until models.length()) {
                             val item = models.optJSONObject(i) ?: continue
-                            if (item.optString("visibility") != "list") continue
-                            val slug = item.optString("slug")
-                            if (slug.isNotBlank()) add(GPTModel(slug, item.optString("display_name", slug)))
+                            val visibility = item.optString("visibility")
+                            if (visibility.isNotBlank() && visibility != "list") continue
+                            val slug = item.optString("slug").ifBlank { item.optString("id") }
+                            val name = item.optString("display_name")
+                                .ifBlank { item.optString("name") }
+                                .ifBlank { slug }
+                            if (slug.isNotBlank()) add(GPTModel(slug, name))
                         }
                     }
                 }
