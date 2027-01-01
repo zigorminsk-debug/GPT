@@ -170,9 +170,9 @@ class ChatGPTAuth(private val context: Context) {
                     </head>
                     <body>
                       <p>Вход завершён. Возвращаемся в GPT Mobile…</p>
-                      <p><a href="gptmobile://auth-complete">Открыть GPT Mobile</a></p>
+                      <p><a href="intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end">Открыть GPT Mobile</a></p>
                       <script>
-                        window.location.replace("gptmobile://auth-complete");
+                        window.location.replace("intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end");
                       </script>
                     </body>
                     </html>
