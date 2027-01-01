@@ -86,6 +86,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Custom Tabs temporarily takes focus during OAuth. Re-apply immersive mode
+        // whenever the native activity becomes visible again.
+        window.decorView.post { hideStatusBar() }
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) hideStatusBar()

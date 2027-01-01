@@ -2,7 +2,7 @@ name: GPT repository check
 
 on:
   push:
-    branches: [main]
+    branches: [main, fix/return-to-app-after-login]
   workflow_dispatch:
 
 permissions:

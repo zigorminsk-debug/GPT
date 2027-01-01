@@ -178,8 +178,9 @@ class ChatGPTAuth(private val context: Context) {
                     </html>
                 """.trimIndent()
                 val bytes = body.toByteArray()
+                val appIntent = "intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end"
                 socket.getOutputStream().write(
-                    ("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray()
+                    ("HTTP/1.1 302 Found\r\nLocation: $appIntent\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray()
                 )
                 socket.getOutputStream().write(bytes)
                 socket.getOutputStream().flush()
