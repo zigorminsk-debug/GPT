@@ -160,28 +160,15 @@ class ChatGPTAuth(private val context: Context) {
                 while (input.readLine()?.isNotEmpty() == true) { /* consume headers */ }
                 val path = requestLine.split(" ").getOrNull(1) ?: error("Некорректный callback")
                 val query = Uri.parse("http://127.0.0.1$path")
-                val body = """
-                    <!doctype html>
-                    <html lang="ru">
-                    <head>
-                      <meta charset="utf-8">
-                      <meta name="viewport" content="width=device-width, initial-scale=1">
-                      <title>GPT Mobile</title>
-                    </head>
-                    <body>
-                      <p>Вход завершён. Возвращаемся в GPT Mobile…</p>
-                      <p><a href="intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end">Открыть GPT Mobile</a></p>
-                      <script>
-                        window.location.replace("intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end");
-                      </script>
-                    </body>
-                    </html>
-                """.trimIndent()
-                val bytes = body.toByteArray()
-                socket.getOutputStream().write(
-                    ("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray()
-                )
-                socket.getOutputStream().write(bytes)
+                // Finish the loopback callback with an HTTP redirect to the app.
+                // A JavaScript intent:// navigation can be blocked by Chrome because
+                // it is not a direct user gesture, leaving the Custom Tab on screen.
+                val appReturn = "intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end"
+                val response = "HTTP/1.1 302 Found\\r\\n" +
+                    "Location: $appReturn\\r\\n" +
+                    "Content-Length: 0\\r\\n" +
+                    "Connection: close\\r\\n\\r\\n"
+                socket.getOutputStream().write(response.toByteArray(Charsets.UTF_8))
                 socket.getOutputStream().flush()
                 query
             }
