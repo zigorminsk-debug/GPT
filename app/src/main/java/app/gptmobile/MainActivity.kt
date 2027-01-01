@@ -1,5 +1,6 @@
 package app.gptmobile
 
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -30,6 +31,7 @@ private data class ChatMessage(val id: Long, val text: String, val fromUser: Boo
 class MainActivity : ComponentActivity() {
     private val auth by lazy { ChatGPTAuth(applicationContext) }
     private val api by lazy { ChatGPTApi(auth) }
+    private val uiPrefs by lazy { getSharedPreferences("gpt_mobile_ui", MODE_PRIVATE) }
     private var account by mutableStateOf<ChatGPTAuth.Account?>(null)
     private var signingIn by mutableStateOf(false)
     private var sending by mutableStateOf(false)
@@ -41,6 +43,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         account = runCatching { auth.currentAccount() }.getOrNull()
+        val launchedByAuthReturn = isAuthCompleteIntent(intent)
+        if (launchedByAuthReturn) clearPendingSignIn()
         setContent {
             GPTMobileApp(
                 account = account,
@@ -58,17 +62,63 @@ class MainActivity : ComponentActivity() {
                 onNewChat = { messages = emptyList() }
             )
         }
+        when {
+            account != null -> Unit
+            launchedByAuthReturn ->
+                status = "Вход не завершился. Нажмите «Продолжить с ChatGPT» ещё раз."
+            pendingSignInAgeMs() < SIGNIN_PENDING_TTL_MS ->
+                status = "Вход уже открыт в браузере. Завершите его там."
+        }
         if (account != null) loadModels()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (isAuthCompleteIntent(intent)) {
+            // Возврат из OAuth: браузер уже закрылся, забираем управление обратно.
+            clearPendingSignIn()
+            signingIn = false
+            status = "Вход завершён, сохраняю сессию…"
+        }
+    }
+
+    private fun isAuthCompleteIntent(intent: Intent?): Boolean =
+        intent?.action == Intent.ACTION_VIEW &&
+            intent.data?.scheme == "gptmobile" &&
+            intent.data?.host == "auth-complete"
+
+    private fun pendingSignInAgeMs(): Long {
+        val since = uiPrefs.getLong(SIGNIN_PENDING_SINCE, 0L)
+        return if (since == 0L) Long.MAX_VALUE else System.currentTimeMillis() - since
+    }
+
+    private fun beginPendingSignIn() {
+        uiPrefs.edit().putLong(SIGNIN_PENDING_SINCE, System.currentTimeMillis()).apply()
+    }
+
+    private fun clearPendingSignIn() {
+        uiPrefs.edit().remove(SIGNIN_PENDING_SINCE).apply()
     }
 
     private fun startSignIn() {
         if (signingIn) return
+        if (pendingSignInAgeMs() < SIGNIN_PENDING_TTL_MS) {
+            status = "Вход уже открыт в браузере. Завершите его там."
+            return
+        }
         signingIn = true
+        beginPendingSignIn()
         status = "Открой системный браузер и подтверди доступ к ChatGPT."
         lifecycleScope.launch {
             try {
                 account = auth.signIn { url ->
-                    CustomTabsIntent.Builder().build().launchUrl(this@MainActivity, Uri.parse(url))
+                    val tab = CustomTabsIntent.Builder()
+                        .setDefaultColorScheme(CustomTabsIntent.COLOR_SCHEME_DARK)
+                        .setUrlBarHidingEnabled(true)
+                        .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
+                        .build()
+                    tab.launchUrl(this@MainActivity, Uri.parse(url))
                 }
                 status = "Аккаунт подключён. Загружаю доступные модели…"
                 loadModels()
@@ -76,11 +126,13 @@ class MainActivity : ComponentActivity() {
                 status = e.message ?: "Не удалось выполнить вход."
             } finally {
                 signingIn = false
+                clearPendingSignIn()
             }
         }
     }
 
     private fun startSignOut() {
+        clearPendingSignIn()
         lifecycleScope.launch {
             val remoteRevoked = runCatching { auth.signOut() }.getOrDefault(false)
             account = null
@@ -137,6 +189,11 @@ class MainActivity : ComponentActivity() {
                 sending = false
             }
         }
+    }
+
+    private companion object {
+        const val SIGNIN_PENDING_SINCE = "signin_pending_since"
+        const val SIGNIN_PENDING_TTL_MS = 10 * 60 * 1000L
     }
 }
 

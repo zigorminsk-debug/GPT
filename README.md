@@ -8,6 +8,9 @@ An independent Android client prototype using Kotlin and Jetpack Compose.
 - OpenAI Sign in with ChatGPT for open-source clients.
 - OAuth authorization in the system browser with PKCE, state and nonce.
 - Loopback callback on `127.0.0.1` using the fixed `/auth/callback` path.
+- After authorization the loopback page returns the browser straight into the app
+  (HTTP 302 to an Android intent), so the sign-in Custom Tab does not linger on screen.
+- Repeated taps on sign-in while a browser session is pending are deduplicated.
 - ID-token signature, issuer, audience, expiry and nonce validation.
 - Encrypted local storage for OAuth credentials.
 - Rotating refresh-token support and remote session revocation on sign-out.

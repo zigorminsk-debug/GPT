@@ -165,16 +165,26 @@ class ChatGPTAuth(private val context: Context) {
                         ?: error("Некорректный callback")
                     val uri = Uri.parse("http://127.0.0.1$requestTarget")
                     val isCallback = uri.path == "/auth/callback"
-                    val body = if (isCallback) {
-                        "<html><meta charset=utf-8><body>Авторизация завершена. Можно вернуться в GPT Mobile.</body></html>"
-                    } else ""
-                    val bytes = body.toByteArray()
-                    val statusLine = if (isCallback) "HTTP/1.1 200 OK" else "HTTP/1.1 204 No Content"
-                    socket.getOutputStream().write(
-                        ("$statusLine\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray()
-                    )
-                    socket.getOutputStream().write(bytes)
-                    socket.getOutputStream().flush()
+                    val output = socket.getOutputStream()
+                    if (isCallback) {
+                        // Завершаем вход одним действием: браузер 302-редиректится на
+                        // Android intent приложения, Custom Tab уходит с переднего плана,
+                        // GPT Mobile возвращается сам — без второго нажатия пользователя.
+                        // Обмен code/PKCE на токены продолжается параллельно ниже.
+                        val response = "HTTP/1.1 302 Found\r\n" +
+                            "Location: intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end\r\n" +
+                            "Cache-Control: no-store\r\n" +
+                            "Content-Length: 0\r\n" +
+                            "Connection: close\r\n\r\n"
+                        output.write(response.toByteArray(Charsets.UTF_8))
+                    } else {
+                        // favicon.ico и прочие служебные запросы браузера игнорируем.
+                        output.write(
+                            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .toByteArray(Charsets.UTF_8)
+                        )
+                    }
+                    output.flush()
                     if (isCallback) uri else null
                 }
                 if (query != null) callback = query
