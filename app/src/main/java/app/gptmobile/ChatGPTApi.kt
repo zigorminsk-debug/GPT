@@ -2,12 +2,14 @@ package app.gptmobile
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.delay
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 data class GPTModel(val slug: String, val name: String)
@@ -24,22 +26,43 @@ class ChatGPTApi(private val auth: ChatGPTAuth) {
             .header("Authorization", "Bearer $token")
             .get()
             .build()
-        http.newCall(request).execute().use { response ->
-            val raw = response.body?.string().orEmpty()
-            if (!response.isSuccessful) throw apiError(response.code, raw)
-            val root = JSONObject(raw)
-            val models = root.optJSONArray("models") ?: JSONArray()
-            buildList {
-                for (i in 0 until models.length()) {
-                    val item = models.optJSONObject(i) ?: continue
-                    if (item.optString("visibility") != "list") continue
-                    val slug = item.optString("slug")
-                    if (slug.isNotBlank()) add(GPTModel(slug, item.optString("display_name", slug)))
+
+        var lastError: IOException? = null
+        repeat(3) { attempt ->
+            try {
+                return@withContext http.newCall(request).execute().use { response ->
+                    val raw = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        if (response.code == 408 || response.code == 429 || response.code >= 500) {
+                            throw IOException("Временная ошибка загрузки моделей (" + response.code + ").")
+                        }
+                        throw apiError(response.code, raw)
+                    }
+                    val root = JSONObject(raw)
+                    // The public /v1/models schema uses "data" with id/name.
+                    // Some ChatGPT account endpoints expose "models" with slug/display_name.
+                    val models = root.optJSONArray("data") ?: root.optJSONArray("models") ?: JSONArray()
+                    buildList {
+                        for (i in 0 until models.length()) {
+                            val item = models.optJSONObject(i) ?: continue
+                            val visibility = item.optString("visibility")
+                            if (visibility.isNotBlank() && visibility != "list") continue
+                            val slug = item.optString("slug").ifBlank { item.optString("id") }
+                            val name = item.optString("display_name")
+                                .ifBlank { item.optString("name") }
+                                .ifBlank { slug }
+                            if (slug.isNotBlank()) add(GPTModel(slug, name))
+                        }
+                    }
                 }
+            } catch (e: IOException) {
+                lastError = e
+                if (attempt == 2) throw e
+                delay(700L * (attempt + 1))
             }
         }
+        throw lastError ?: IOException("Не удалось загрузить модели.")
     }
-
     suspend fun sendMessage(
         model: String,
         prompt: String,

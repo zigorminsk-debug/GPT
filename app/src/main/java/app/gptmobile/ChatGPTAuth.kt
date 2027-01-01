@@ -160,10 +160,27 @@ class ChatGPTAuth(private val context: Context) {
                 while (input.readLine()?.isNotEmpty() == true) { /* consume headers */ }
                 val path = requestLine.split(" ").getOrNull(1) ?: error("Некорректный callback")
                 val query = Uri.parse("http://127.0.0.1$path")
-                val body = "<html><meta charset=utf-8><body>Авторизация завершена. Можно вернуться в GPT Mobile.</body></html>"
+                val body = """
+                    <!doctype html>
+                    <html lang="ru">
+                    <head>
+                      <meta charset="utf-8">
+                      <meta name="viewport" content="width=device-width, initial-scale=1">
+                      <title>GPT Mobile</title>
+                    </head>
+                    <body>
+                      <p>Вход завершён. Возвращаемся в GPT Mobile…</p>
+                      <p><a href="intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end">Открыть GPT Mobile</a></p>
+                      <script>
+                        window.location.replace("intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end");
+                      </script>
+                    </body>
+                    </html>
+                """.trimIndent()
                 val bytes = body.toByteArray()
+                val appIntent = "intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end"
                 socket.getOutputStream().write(
-                    ("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray()
+                    ("HTTP/1.1 302 Found\r\nLocation: $appIntent\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray()
                 )
                 socket.getOutputStream().write(bytes)
                 socket.getOutputStream().flush()
