@@ -74,6 +74,18 @@ class MainActivity : ComponentActivity() {
         if (account != null && !hasFreshModelCache()) loadModels()
     }
 
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.action == android.content.Intent.ACTION_VIEW &&
+            intent.data?.scheme == "gptmobile" &&
+            intent.data?.host == "auth-complete"
+        ) {
+            hideStatusBar()
+            status = "Возвращаемся в GPT Mobile…"
+        }
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) hideStatusBar()
