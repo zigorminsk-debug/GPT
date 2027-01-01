@@ -183,39 +183,88 @@ class ChatGPTAuth(private val context: Context) {
                 openBrowser(url)
             }
 
-            // Ignore browser resource requests and wait for the actual OAuth callback.
+            // Chrome (Local/Private Network Access): публичная страница не может
+            // обратиться к loopback без разрешения и CORS-префлайта. Если сервер не
+            // отвечает на OPTIONS-preflight с Access-Control-Allow-Private-Network,
+            // fetch авторизации блокируется ещё до доставки кода — спиннер висит вечно,
+            // хотя OpenAI одобрил вход (отсюда письма о подключении). Поэтому:
+            //  - OPTIONS -> 204 с CORS/PNA-заголовками (это НЕ callback);
+            //  - GET /auth/callback -> 200 HTML-страница завершения с CORS/PNA-заголовками
+            //    и автовозвратом в приложение (мета-refresh -> intent://), которая
+            //    читается и как страница навигации, и как ответ fetch().
             var callback: Uri? = null
             while (callback == null) {
                 val query = try {
                     server.accept().use { socket ->
-                    socket.soTimeout = 30_000
-                    val input = socket.getInputStream().bufferedReader(Charsets.UTF_8)
-                    val requestLine = input.readLine() ?: error("Пустой ответ авторизации")
-                    while (input.readLine()?.isNotEmpty() == true) { /* consume headers */ }
-                    val requestTarget = requestLine.split(" ").getOrNull(1)
-                        ?: error("Некорректный callback")
-                    val uri = Uri.parse("http://127.0.0.1$requestTarget")
-                    val isCallback = uri.path == "/auth/callback"
-                    val output = socket.getOutputStream()
-                    if (isCallback) {
-                        // Завершаем вход одним действием: браузер 302-редиректится на
-                        // Android intent приложения, Custom Tab уходит с переднего плана,
-                        // GPT Mobile возвращается сам — без второго нажатия пользователя.
-                        // Обмен code/PKCE на токены продолжается параллельно ниже.
-                        val response = "HTTP/1.1 302 Found\r\n" +
-                            "Location: intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end\r\n" +
-                            "Cache-Control: no-store\r\n" +
-                            "Content-Length: 0\r\n" +
-                            "Connection: close\r\n\r\n"
-                        output.write(response.toByteArray(Charsets.UTF_8))
-                    } else {
-                        // favicon.ico и прочие служебные запросы браузера игнорируем.
-                        output.write(
-                            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                .toByteArray(Charsets.UTF_8)
-                        )
-                    }
-                    output.flush()
+                        socket.soTimeout = 30_000
+                        val input = socket.getInputStream().bufferedReader(Charsets.UTF_8)
+                        val requestLine = input.readLine() ?: error("Пустой ответ авторизации")
+                        val method = requestLine.substringBefore(' ').trim().uppercase()
+                        var origin = "*"
+                        var requestedHeaders = "*"
+                        while (true) {
+                            val line = input.readLine() ?: break
+                            if (line.isEmpty()) break
+                            val idx = line.indexOf(':')
+                            if (idx > 0) {
+                                val key = line.substring(0, idx).trim().lowercase()
+                                val value = line.substring(idx + 1).trim()
+                                when (key) {
+                                    "origin" -> origin = value.ifBlank { "*" }
+                                    "access-control-request-headers" -> requestedHeaders = value.ifBlank { "*" }
+                                }
+                            }
+                        }
+                        val requestTarget = requestLine.split(" ").getOrNull(1)
+                            ?: error("Некорректный callback")
+                        val uri = Uri.parse("http://127.0.0.1$requestTarget")
+                        // OPTIONS-preflight не является callback'ом — он лишь открывает доступ.
+                        val isCallback = uri.path == "/auth/callback" && method != "OPTIONS"
+                        val output = socket.getOutputStream()
+                        when {
+                            method == "OPTIONS" -> {
+                                val response = "HTTP/1.1 204 No Content\r\n" +
+                                    "Access-Control-Allow-Origin: $origin\r\n" +
+                                    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
+                                    "Access-Control-Allow-Headers: $requestedHeaders\r\n" +
+                                    "Access-Control-Allow-Private-Network: true\r\n" +
+                                    "Access-Control-Max-Age: 3600\r\n" +
+                                    "Content-Length: 0\r\nConnection: close\r\n\r\n"
+                                output.write(response.toByteArray(Charsets.UTF_8))
+                            }
+                            isCallback -> {
+                                val appReturn = "intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end"
+                                val body = "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">" +
+                                    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+                                    "<title>GPT Mobile</title>" +
+                                    "<meta http-equiv=\"refresh\" content=\"0;url=$appReturn\">" +
+                                    "</head><body style=\"background:#101214;color:#E6ECE9;font-family:sans-serif;" +
+                                    "display:flex;height:100vh;margin:0;align-items:center;justify-content:center\">" +
+                                    "<div style=\"text-align:center\"><h2>Вход подтверждён</h2>" +
+                                    "<p>Возвращаемся в GPT Mobile…</p>" +
+                                    "<p><a style=\"color:#9CCDBB\" href=\"$appReturn\">Открыть GPT Mobile</a></p>" +
+                                    "<script>location.replace(\"$appReturn\")</script></div></body></html>"
+                                val bytes = body.toByteArray(Charsets.UTF_8)
+                                val response = "HTTP/1.1 200 OK\r\n" +
+                                    "Content-Type: text/html; charset=utf-8\r\n" +
+                                    "Access-Control-Allow-Origin: *\r\n" +
+                                    "Access-Control-Allow-Private-Network: true\r\n" +
+                                    "Cache-Control: no-store\r\n" +
+                                    "Content-Length: ${bytes.size}\r\n" +
+                                    "Connection: close\r\n\r\n"
+                                output.write(response.toByteArray(Charsets.UTF_8))
+                                output.write(bytes)
+                            }
+                            else -> {
+                                // favicon.ico и прочие служебные запросы браузера игнорируем.
+                                val response = "HTTP/1.1 204 No Content\r\n" +
+                                    "Access-Control-Allow-Origin: *\r\n" +
+                                    "Access-Control-Allow-Private-Network: true\r\n" +
+                                    "Content-Length: 0\r\nConnection: close\r\n\r\n"
+                                output.write(response.toByteArray(Charsets.UTF_8))
+                            }
+                        }
+                        output.flush()
                         if (isCallback) uri else null
                     }
                 } catch (e: Exception) {
