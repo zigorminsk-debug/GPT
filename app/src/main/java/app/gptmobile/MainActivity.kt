@@ -114,7 +114,7 @@ class MainActivity : ComponentActivity() {
             try {
                 account = auth.signIn { url ->
                     val tab = CustomTabsIntent.Builder()
-                        .setDefaultColorScheme(CustomTabsIntent.COLOR_SCHEME_DARK)
+                        .setColorScheme(CustomTabsIntent.COLOR_SCHEME_DARK)
                         .setUrlBarHidingEnabled(true)
                         .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
                         .build()
