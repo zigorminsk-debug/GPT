@@ -38,6 +38,7 @@ class ChatGPTAuth(private val context: Context) {
 
     data class Account(val email: String, val clientId: String)
     private val refreshMutex = Mutex()
+    private val signInMutex = Mutex()
 
     private fun prefs() = EncryptedSharedPreferences.create(
         context,
@@ -118,7 +119,8 @@ class ChatGPTAuth(private val context: Context) {
         revoked
     }
 
-    suspend fun signIn(openBrowser: (String) -> Unit): Account = withContext(Dispatchers.IO) {
+    suspend fun signIn(openBrowser: (String) -> Unit): Account = signInMutex.withLock {
+        withContext(Dispatchers.IO) {
         val p = prefs()
         val hostId = p.getString("host_id", null) ?: "urn:uuid:${UUID.randomUUID()}".also {
             p.edit().putString("host_id", it).apply()
@@ -153,45 +155,33 @@ class ChatGPTAuth(private val context: Context) {
                 openBrowser(url)
             }
 
-            val callback = server.accept().use { socket ->
-                socket.soTimeout = 30_000
-                val input = socket.getInputStream().bufferedReader(Charsets.UTF_8)
-                val requestLine = input.readLine() ?: error("Пустой ответ авторизации")
-                while (input.readLine()?.isNotEmpty() == true) { /* consume headers */ }
-                val path = requestLine.split(" ").getOrNull(1) ?: error("Некорректный callback")
-                val query = Uri.parse("http://127.0.0.1$path")
-                val body = """
-                    <!doctype html>
-                    <html lang="ru">
-                    <head>
-                      <meta charset="utf-8">
-                      <meta name="viewport" content="width=device-width, initial-scale=1">
-                      <title>GPT Mobile</title>
-                    </head>
-                    <body>
-                      <p>Вход завершён. Возвращаемся в GPT Mobile…</p>
-                      <p><a href="intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end">Открыть GPT Mobile</a></p>
-                      <script>
-                        window.location.replace("intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end");
-                      </script>
-                    </body>
-                    </html>
-                """.trimIndent()
-                val bytes = body.toByteArray()
-                val appIntent = "intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end"
-                socket.getOutputStream().write(
-                    ("HTTP/1.1 302 Found\r\nLocation: $appIntent\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").toByteArray()
-                )
-                socket.getOutputStream().write(bytes)
-                socket.getOutputStream().flush()
-                query
+            var callback: Uri? = null
+            while (callback == null) {
+                server.accept().use { socket ->
+                    socket.soTimeout = 30_000
+                    val input = socket.getInputStream().bufferedReader(Charsets.UTF_8)
+                    val requestLine = input.readLine() ?: return@use
+                    while (input.readLine()?.isNotEmpty() == true) { /* consume headers */ }
+                    val requestTarget = requestLine.split(" ").getOrNull(1) ?: return@use
+                    val query = Uri.parse("http://127.0.0.1$requestTarget")
+                    val isCallback = query.path == "/auth/callback"
+                    val appIntent = "intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end"
+                    val response = if (isCallback) {
+                        "HTTP/1.1 302 Found\\r\\nLocation: $appIntent\\r\\nContent-Length: 0\\r\\nCache-Control: no-store\\r\\nConnection: close\\r\\n\\r\\n"
+                    } else {
+                        "HTTP/1.1 404 Not Found\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n"
+                    }
+                    socket.getOutputStream().write(response.toByteArray(Charsets.US_ASCII))
+                    socket.getOutputStream().flush()
+                    if (isCallback) callback = query
+                }
             }
-
-            require(callback.getQueryParameter("state") == state) { "Проверка OAuth state не пройдена" }
-            callback.getQueryParameter("error")?.let { error("OpenAI отклонил вход: $it") }
-            val code = callback.getQueryParameter("code") ?: error("OpenAI не вернул код авторизации")
+            val callbackUri = callback ?: error("OAuth callback не получен")
+            require(callbackUri.getQueryParameter("state") == state) { "Проверка OAuth state не пройдена" }
+            callbackUri.getQueryParameter("error")?.let { error("OpenAI отклонил вход: $it") }
+            val code = callbackUri.getQueryParameter("code") ?: error("OpenAI не вернул код авторизации")
             val savedClientId = p.getString("client_id", null)
-            val callbackClientId = callback.getQueryParameter("client_id")
+            val callbackClientId = callbackUri.getQueryParameter("client_id")
             if (savedClientId != null && callbackClientId != null && savedClientId != callbackClientId) {
                 error("OpenAI вернул другой client_id для существующего подключения.")
             }
@@ -237,6 +227,7 @@ class ChatGPTAuth(private val context: Context) {
                 .apply()
             Account(email, issuedClientId)
         }
+    }
     }
 
     private fun verifyIdToken(token: String, clientId: String, expectedNonce: String): JSONObject {
