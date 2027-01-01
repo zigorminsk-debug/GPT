@@ -31,6 +31,8 @@ import java.util.concurrent.TimeUnit
  * Open-source Sign in with ChatGPT flow.
  * The loopback listener exists only during an explicit user sign-in attempt.
  */
+class SignInCancelledException : Exception("Вход отменён пользователем")
+
 class ChatGPTAuth(private val context: Context) {
     private val http = OkHttpClient.Builder()
         .callTimeout(45, TimeUnit.SECONDS)
@@ -38,6 +40,15 @@ class ChatGPTAuth(private val context: Context) {
 
     data class Account(val email: String, val clientId: String)
     private val refreshMutex = Mutex()
+
+    @Volatile private var cancelled = false
+    @Volatile private var activeListener: ServerSocket? = null
+
+    /** Закрывает loopback-слушатель и прерывает ожидающий вход из другого потока. */
+    fun cancelPendingSignIn() {
+        cancelled = true
+        runCatching { activeListener?.close() }
+    }
 
     private fun prefs() = EncryptedSharedPreferences.create(
         context,
@@ -130,14 +141,18 @@ class ChatGPTAuth(private val context: Context) {
             MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII))
         )
 
+        cancelled = false
+        try {
         ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { server ->
             // Окно ожидания колбэка должно пережить чтение экрана согласия и подписание.
             // Дефолтные 3 минуты убивали слушатель ДО того, как пользователь успевал
             // нажать «Подключить» — браузер после авторизации упирался в мёртвый порт.
             server.soTimeout = 15 * 60 * 1000
+            activeListener = server
             val redirect = "http://127.0.0.1:${server.localPort}/auth/callback"
+            val savedClientId = p.getString("client_id", null)
             val params = linkedMapOf(
-                "client_id" to (p.getString("client_id", null) ?: "dynamic_agent_client"),
+                "client_id" to (savedClientId ?: "dynamic_agent_client"),
                 "response_type" to "code",
                 "redirect_uri" to redirect,
                 "scope" to "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
@@ -148,7 +163,17 @@ class ChatGPTAuth(private val context: Context) {
                 "code_challenge" to challenge,
                 "ext_agent_host_id" to hostId
             )
-            if (p.getString("client_id", null) == null) params["agent_name_hint"] = "GPT Mobile"
+            if (savedClientId == null) {
+                params["agent_name_hint"] = "GPT Mobile"
+            } else {
+                // Повторная авторизация: id_token_hint идентифицирует аккаунт и по
+                // документации SIWC пропускает выбор аккаунта/consent — без него
+                // каждый вход выглядел как полная повторная авторизация.
+                p.getString("id_token", null)?.takeIf { it.isNotBlank() }
+                    ?.let { params["id_token_hint"] = it }
+                p.getString("email", null)?.takeIf { it.isNotBlank() }
+                    ?.let { params["login_hint"] = it }
+            }
             val url = "https://auth.openai.com/api/accounts/authorize?" +
                 params.entries.joinToString("&") { "${enc(it.key)}=${enc(it.value)}" }
 
@@ -159,7 +184,8 @@ class ChatGPTAuth(private val context: Context) {
             // Ignore browser resource requests and wait for the actual OAuth callback.
             var callback: Uri? = null
             while (callback == null) {
-                val query = server.accept().use { socket ->
+                val query = try {
+                    server.accept().use { socket ->
                     socket.soTimeout = 30_000
                     val input = socket.getInputStream().bufferedReader(Charsets.UTF_8)
                     val requestLine = input.readLine() ?: error("Пустой ответ авторизации")
@@ -188,7 +214,11 @@ class ChatGPTAuth(private val context: Context) {
                         )
                     }
                     output.flush()
-                    if (isCallback) uri else null
+                        if (isCallback) uri else null
+                    }
+                } catch (e: Exception) {
+                    if (cancelled) throw SignInCancelledException()
+                    throw e
                 }
                 if (query != null) callback = query
             }
@@ -196,7 +226,6 @@ class ChatGPTAuth(private val context: Context) {
             require(callbackUri.getQueryParameter("state") == state) { "Проверка OAuth state не пройдена" }
             callbackUri.getQueryParameter("error")?.let { error("OpenAI отклонил вход: $it") }
             val code = callbackUri.getQueryParameter("code") ?: error("OpenAI не вернул код авторизации")
-            val savedClientId = p.getString("client_id", null)
             val callbackClientId = callbackUri.getQueryParameter("client_id")
             if (savedClientId != null && callbackClientId != null && savedClientId != callbackClientId) {
                 error("OpenAI вернул другой client_id для существующего подключения.")
@@ -242,6 +271,9 @@ class ChatGPTAuth(private val context: Context) {
                 .putString("scopes", scopes.joinToString(" "))
                 .apply()
             Account(email, issuedClientId)
+        }
+        } finally {
+            activeListener = null
         }
     }
 
