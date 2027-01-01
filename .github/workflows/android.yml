@@ -40,7 +40,11 @@ jobs:
           echo "ANDROID_KEY_ALIAS=$ANDROID_KEY_ALIAS" >> "$GITHUB_ENV"
           echo "ANDROID_KEY_PASSWORD=$ANDROID_KEY_PASSWORD" >> "$GITHUB_ENV"
       - name: Build debug APK
-        run: gradle :app:assembleDebug
+        run: |
+          if ! gradle :app:assembleDebug --console=plain > /tmp/gradle.log 2>&1; then
+            grep -E "e: |error: |What went wrong|FAILURE" /tmp/gradle.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
       - name: Run app in Android emulator
         continue-on-error: true
         uses: reactivecircus/android-emulator-runner@v2
