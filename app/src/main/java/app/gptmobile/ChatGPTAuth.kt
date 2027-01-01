@@ -354,7 +354,7 @@ class ChatGPTAuth(private val context: Context) {
         .replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
-        .replace('"', "&quot;")
+        .replace("\"", "&quot;")
 
     private fun verifyIdToken(token: String, clientId: String, expectedNonce: String): JSONObject {
         val jwt = SignedJWT.parse(token)
