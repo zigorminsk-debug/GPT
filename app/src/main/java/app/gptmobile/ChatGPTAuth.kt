@@ -160,7 +160,23 @@ class ChatGPTAuth(private val context: Context) {
                 while (input.readLine()?.isNotEmpty() == true) { /* consume headers */ }
                 val path = requestLine.split(" ").getOrNull(1) ?: error("Некорректный callback")
                 val query = Uri.parse("http://127.0.0.1$path")
-                val body = "<html><meta charset=utf-8><body>Авторизация завершена. Можно вернуться в GPT Mobile.</body></html>"
+                val body = """
+                    <!doctype html>
+                    <html lang="ru">
+                    <head>
+                      <meta charset="utf-8">
+                      <meta name="viewport" content="width=device-width, initial-scale=1">
+                      <title>GPT Mobile</title>
+                    </head>
+                    <body>
+                      <p>Вход завершён. Возвращаемся в GPT Mobile…</p>
+                      <p><a href="gptmobile://auth-complete">Открыть GPT Mobile</a></p>
+                      <script>
+                        window.location.replace("gptmobile://auth-complete");
+                      </script>
+                    </body>
+                    </html>
+                """.trimIndent()
                 val bytes = body.toByteArray()
                 socket.getOutputStream().write(
                     ("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray()
