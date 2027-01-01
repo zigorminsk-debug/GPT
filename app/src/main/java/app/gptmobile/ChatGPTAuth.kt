@@ -160,28 +160,16 @@ class ChatGPTAuth(private val context: Context) {
                 while (input.readLine()?.isNotEmpty() == true) { /* consume headers */ }
                 val path = requestLine.split(" ").getOrNull(1) ?: error("Некорректный callback")
                 val query = Uri.parse("http://127.0.0.1$path")
-                val body = """
-                    <!doctype html>
-                    <html lang="ru">
-                    <head>
-                      <meta charset="utf-8">
-                      <meta name="viewport" content="width=device-width, initial-scale=1">
-                      <title>GPT Mobile</title>
-                    </head>
-                    <body>
-                      <p>Вход завершён. Возвращаемся в GPT Mobile…</p>
-                      <p><a href="intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end">Открыть GPT Mobile</a></p>
-                      <script>
-                        window.location.replace("intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end");
-                      </script>
-                    </body>
-                    </html>
-                """.trimIndent()
-                val bytes = body.toByteArray()
+                require(query.getQueryParameter("state") == state) { "Проверка OAuth state не пройдена" }
+                query.getQueryParameter("error")?.let { error("OpenAI отклонил вход: $it") }
+                require(!query.getQueryParameter("code").isNullOrBlank()) { "OpenAI не вернул код авторизации" }
+
+                // Use a top-level Android intent redirect instead of JavaScript. Chrome may
+                // block script-driven intent launches from an OAuth callback page.
+                val appReturn = "intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end"
                 socket.getOutputStream().write(
-                    ("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray()
+                    ("HTTP/1.1 302 Found\\r\\nLocation: $appReturn\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n").toByteArray()
                 )
-                socket.getOutputStream().write(bytes)
                 socket.getOutputStream().flush()
                 query
             }
