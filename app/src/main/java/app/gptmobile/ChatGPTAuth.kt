@@ -165,19 +165,30 @@ class ChatGPTAuth(private val context: Context) {
                         ?: error("Некорректный callback")
                     val uri = Uri.parse("http://127.0.0.1$requestTarget")
                     val isCallback = uri.path == "/auth/callback"
-                    val body = if (isCallback) {
-                        "<html><meta charset=utf-8><body>Авторизация завершена. Можно вернуться в GPT Mobile.</body></html>"
-                    } else ""
-                    val bytes = body.toByteArray()
-                    val statusLine = if (isCallback) "HTTP/1.1 200 OK" else "HTTP/1.1 204 No Content"
-                    socket.getOutputStream().write(
-                        ("$statusLine\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n").toByteArray()
-                    )
-                    socket.getOutputStream().write(bytes)
-                    socket.getOutputStream().flush()
-                    if (isCallback) uri else null
-                }
-                if (query != null) callback = query
+                    val output = socket.getOutputStream()
+                    if (isCallback) {
+                        // Return a standards-compliant 302 with actual CRLF delimiters.
+                        // Literal backslash-r/backslash-n bytes are invalid HTTP header separators.
+                        // AndroidManifest.xml explicitly registers this intent destination.
+                        val appReturn = "intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end"
+                        val response = "HTTP/1.1 302 Found\r\n" +
+                            "Location: $appReturn\r\n" +
+                            "Cache-Control: no-store\r\n" +
+                            "Content-Length: 0\r\n" +
+                            "Connection: close\r\n\r\n"
+                        output.write(response.toByteArray(Charsets.UTF_8))
+                        output.flush()
+                        uri
+                    } else {
+                        // Ignore browser resource requests; only /auth/callback completes OAuth.
+                        output.write(
+                            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .toByteArray(Charsets.UTF_8)
+                        )
+                        output.flush()
+                        null
+                    }
+                    if (query != null) callback = query
             }
             val callbackUri = callback ?: error("OAuth callback не получен")
             require(callbackUri.getQueryParameter("state") == state) { "Проверка OAuth state не пройдена" }
