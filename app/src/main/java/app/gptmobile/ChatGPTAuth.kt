@@ -154,7 +154,8 @@ class ChatGPTAuth(private val context: Context) {
             }
 
             // Ignore browser resource requests and wait for the actual OAuth callback.
-            val callback = while (true) {
+            var callback: Uri? = null
+            while (callback == null) {
                 val query = server.accept().use { socket ->
                     socket.soTimeout = 30_000
                     val input = socket.getInputStream().bufferedReader(Charsets.UTF_8)
@@ -176,13 +177,14 @@ class ChatGPTAuth(private val context: Context) {
                     socket.getOutputStream().flush()
                     if (isCallback) uri else null
                 }
-                if (query != null) break query
+                if (query != null) callback = query
             }
-            require(callback.getQueryParameter("state") == state) { "Проверка OAuth state не пройдена" }
-            callback.getQueryParameter("error")?.let { error("OpenAI отклонил вход: $it") }
-            val code = callback.getQueryParameter("code") ?: error("OpenAI не вернул код авторизации")
+            val callbackUri = callback ?: error("OAuth callback не получен")
+            require(callbackUri.getQueryParameter("state") == state) { "Проверка OAuth state не пройдена" }
+            callbackUri.getQueryParameter("error")?.let { error("OpenAI отклонил вход: $it") }
+            val code = callbackUri.getQueryParameter("code") ?: error("OpenAI не вернул код авторизации")
             val savedClientId = p.getString("client_id", null)
-            val callbackClientId = callback.getQueryParameter("client_id")
+            val callbackClientId = callbackUri.getQueryParameter("client_id")
             if (savedClientId != null && callbackClientId != null && savedClientId != callbackClientId) {
                 error("OpenAI вернул другой client_id для существующего подключения.")
             }
