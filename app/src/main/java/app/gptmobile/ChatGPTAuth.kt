@@ -167,9 +167,9 @@ class ChatGPTAuth(private val context: Context) {
                     val isCallback = query.path == "/auth/callback"
                     val appIntent = "intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end"
                     val response = if (isCallback) {
-                        "HTTP/1.1 302 Found\\r\\nLocation: $appIntent\\r\\nContent-Length: 0\\r\\nCache-Control: no-store\\r\\nConnection: close\\r\\n\\r\\n"
+                        "HTTP/1.1 302 Found\r\nLocation: $appIntent\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
                     } else {
-                        "HTTP/1.1 404 Not Found\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n"
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     }
                     socket.getOutputStream().write(response.toByteArray(Charsets.US_ASCII))
                     socket.getOutputStream().flush()
