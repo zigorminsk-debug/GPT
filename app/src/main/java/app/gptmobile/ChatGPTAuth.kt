@@ -234,16 +234,36 @@ class ChatGPTAuth(private val context: Context) {
                             }
                             isCallback -> {
                                 val appReturn = "intent://auth-complete#Intent;scheme=gptmobile;package=app.gptmobile;end"
-                                val body = "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">" +
-                                    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
-                                    "<title>GPT Mobile</title>" +
-                                    "<meta http-equiv=\"refresh\" content=\"0;url=$appReturn\">" +
-                                    "</head><body style=\"background:#101214;color:#E6ECE9;font-family:sans-serif;" +
-                                    "display:flex;height:100vh;margin:0;align-items:center;justify-content:center\">" +
-                                    "<div style=\"text-align:center\"><h2>Вход подтверждён</h2>" +
-                                    "<p>Возвращаемся в GPT Mobile…</p>" +
-                                    "<p><a style=\"color:#9CCDBB\" href=\"$appReturn\">Открыть GPT Mobile</a></p>" +
-                                    "<script>location.replace(\"$appReturn\")</script></div></body></html>"
+                                fun esc(v: String) = v.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace(""", "&quot;")
+                                val oauthError = uri.getQueryParameter("error")?.let(::esc)
+                                val oauthErrorCode = (uri.getQueryParameter("error_code")
+                                    ?: uri.getQueryParameter("error_description"))?.let(::esc)
+                                val body = if (oauthError == null) {
+                                    "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">" +
+                                        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+                                        "<title>GPT Mobile</title>" +
+                                        "<meta http-equiv=\"refresh\" content=\"0;url=$appReturn\">" +
+                                        "</head><body style=\"background:#101214;color:#E6ECE9;font-family:sans-serif;" +
+                                        "display:flex;height:100vh;margin:0;align-items:center;justify-content:center\">" +
+                                        "<div style=\"text-align:center\"><h2>Вход подтверждён</h2>" +
+                                        "<p>Возвращаемся в GPT Mobile…</p>" +
+                                        "<p><a style=\"color:#9CCDBB\" href=\"$appReturn\">Открыть GPT Mobile</a></p>" +
+                                        "<script>location.replace(\"$appReturn\")</script></div></body></html>"
+                                } else {
+                                    // Ошибка авторизации (например invalid_state): честно показать код,
+                                    // без ложного «подтверждён» и без автоперехода в приложение.
+                                    "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">" +
+                                        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" +
+                                        "<title>GPT Mobile</title>" +
+                                        "</head><body style=\"background:#101214;color:#E6ECE9;font-family:sans-serif;" +
+                                        "display:flex;height:100vh;margin:0;align-items:center;justify-content:center\">" +
+                                        "<div style=\"text-align:center;max-width:90%\"><h2>Вход не завершён</h2>" +
+                                        "<p>OpenAI вернул ошибку: <b>${oauthError}</b>" +
+                                        (if (oauthErrorCode != null) " (${oauthErrorCode})" else "") +
+                                        "</p><p>Закройте окно, вернитесь в GPT Mobile и начните вход заново.</p>" +
+                                        "<p><a style=\"color:#9CCDBB\" href=\"$appReturn\">Открыть GPT Mobile</a></p>" +
+                                        "</div></body></html>"
+                                }
                                 val bytes = body.toByteArray(Charsets.UTF_8)
                                 val response = "HTTP/1.1 200 OK\r\n" +
                                     "Content-Type: text/html; charset=utf-8\r\n" +
