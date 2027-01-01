@@ -88,14 +88,17 @@ class MainActivity : ComponentActivity() {
         status = "Открой системный браузер и подтверди доступ к ChatGPT."
         lifecycleScope.launch {
             try {
-                account = auth.signIn { url ->
-                    val tab = CustomTabsIntent.Builder()
-                        .setColorScheme(CustomTabsIntent.COLOR_SCHEME_DARK)
-                        .setUrlBarHidingEnabled(true)
-                        .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
-                        .build()
-                    tab.launchUrl(this@MainActivity, Uri.parse(url))
-                }
+                account = auth.signIn(
+                    openBrowser = { url ->
+                        val tab = CustomTabsIntent.Builder()
+                            .setColorScheme(CustomTabsIntent.COLOR_SCHEME_DARK)
+                            .setUrlBarHidingEnabled(true)
+                            .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
+                            .build()
+                        tab.launchUrl(this@MainActivity, Uri.parse(url))
+                    },
+                    onStep = { step -> runOnUiThread { status = step } }
+                )
                 status = "Аккаунт подключён. Загружаю доступные модели…"
                 loadModels()
             } catch (e: SignInCancelledException) {

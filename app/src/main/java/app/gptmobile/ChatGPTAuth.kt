@@ -129,7 +129,7 @@ class ChatGPTAuth(private val context: Context) {
         revoked
     }
 
-    suspend fun signIn(openBrowser: (String) -> Unit): Account = withContext(Dispatchers.IO) {
+    suspend fun signIn(openBrowser: (String) -> Unit, onStep: (String) -> Unit = {}): Account = withContext(Dispatchers.IO) {
         val p = prefs()
         val hostId = p.getString("host_id", null) ?: "urn:uuid:${UUID.randomUUID()}".also {
             p.edit().putString("host_id", it).apply()
@@ -149,6 +149,7 @@ class ChatGPTAuth(private val context: Context) {
             // нажать «Подключить» — браузер после авторизации упирался в мёртвый порт.
             server.soTimeout = 15 * 60 * 1000
             activeListener = server
+            onStep("Слушаю колбэк на 127.0.0.1:" + server.localPort + "…")
             val redirect = "http://127.0.0.1:${server.localPort}/auth/callback"
             val savedClientId = p.getString("client_id", null)
             val params = linkedMapOf(
@@ -177,6 +178,7 @@ class ChatGPTAuth(private val context: Context) {
             val url = "https://auth.openai.com/api/accounts/authorize?" +
                 params.entries.joinToString("&") { "${enc(it.key)}=${enc(it.value)}" }
 
+            onStep("Открываю браузер…")
             withContext(Dispatchers.Main) {
                 openBrowser(url)
             }
@@ -222,6 +224,7 @@ class ChatGPTAuth(private val context: Context) {
                 }
                 if (query != null) callback = query
             }
+            onStep("Колбэк получен. Проверяю state…")
             val callbackUri = callback ?: error("OAuth callback не получен")
             require(callbackUri.getQueryParameter("state") == state) { "Проверка OAuth state не пройдена" }
             callbackUri.getQueryParameter("error")?.let { error("OpenAI отклонил вход: $it") }
@@ -241,6 +244,7 @@ class ChatGPTAuth(private val context: Context) {
                 .add("code_verifier", verifier)
                 .add("resource", "https://api.openai.com/v1")
                 .build()
+            onStep("Обмениваю код на токены…")
             val tokenRequest = Request.Builder()
                 .url("https://auth.openai.com/api/accounts/oauth/token")
                 .post(form)
@@ -251,6 +255,7 @@ class ChatGPTAuth(private val context: Context) {
                 JSONObject(raw)
             }
 
+            onStep("Проверяю подпись ID token…")
             val idToken = tokenJson.getString("id_token")
             val claims = verifyIdToken(idToken, issuedClientId, nonce)
             val scopes = tokenJson.optString("scope", "").split(" ").toSet()
